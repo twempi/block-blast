@@ -1,56 +1,70 @@
-# Run iPad autoplay on a MacBook
+# Block Blast autoplay on macOS only
 
-You need a MacBook with Xcode, an iPad, a USB data cable, and the two-file Block Blast launcher bundle (`blockblast.py` and `blockblast_windows.py`). Keep both files together. Despite its name, `blockblast_windows.py` also uses cross-platform Python and reads screenshots from WebDriverAgent (WDA). Run that launcher, not the Linux entry point `blockblast.py`. You don't need SideTap, Sideloadly, or a separate mirroring app.
+Use one Mac, one iPad with the game installed, and a USB cable that carries data. You don't need Windows, Linux, Git, or a separate screen-mirroring app. WebDriverAgent (WDA) is a small test app that runs on the iPad; the Block Blast helper uses it to see the game and drag pieces.
 
-## 1. Start WebDriverAgent
+## 1. Get the helper and install the Mac tools
 
-1. Plug the unlocked iPad into the MacBook and tap **Trust** if prompted. Enable **Settings → Privacy & Security → Developer Mode** on the iPad if it isn't already on.
-2. Open `~/Projects/WebDriverAgent/WebDriverAgent.xcodeproj` in Xcode. If you don't have it yet, get [Appium WebDriverAgent](https://github.com/appium/WebDriverAgent). For a fresh checkout, add your Apple Account under **Xcode → Settings → Accounts**, then select your team and enable **Automatically manage signing** in the runner target's **Signing & Capabilities**. Use a unique bundle identifier if Xcode reports a conflict.
-3. Select the **WebDriverAgentRunner** scheme and your **physical iPad**, not a simulator. Press **⌘U** (**Product → Test**, not Run). If prompted, trust the developer profile on the iPad under **Settings → General → VPN & Device Management**, then retry.
-4. Leave Xcode testing while you play.
+1. If you don't already have this project folder, open the [Block Blast project on GitHub](https://github.com/twempi/block-blast) in your browser. Click the green **Code** button, then **Download ZIP**. In Finder → **Downloads**, double-click the ZIP to unpack it if Safari hasn't already. Open the folder and check that `blockblast.py` and `blockblast_windows.py` are side by side. The latter is also the Mac launcher despite its name.
+2. Install **Xcode** from the Mac App Store. Open it once and let it install any requested components. In **Xcode → Settings → Accounts**, add your Apple Account. A free account is enough for this setup.
+3. Install [Python for macOS](https://www.python.org/downloads/macos/) using the macOS installer, which includes the window toolkit. Install [Node.js LTS](https://nodejs.org/) for the Appium source tools.
+4. Open **Terminal**: press **⌘Space**, type `Terminal`, then press Return. Install [Homebrew](https://brew.sh/) using the command on its homepage. Follow the installer's **Next steps** if it prints any, then check the setup by running the commands below. Paste one line at a time and press Return; don't copy the surrounding code fence. When a password prompt doesn't show what you type, that's normal.
 
-## 2. Forward WebDriverAgent over USB
+```sh
+brew --version
+python3 --version
+node --version
+```
 
-In Terminal, with [Homebrew](https://brew.sh/) installed:
+## 2. Open and sign WebDriverAgent in Xcode
+
+1. If you already have a working `WebDriverAgent.xcodeproj`, open it and keep its existing signing settings. Otherwise, go to [Appium's releases](https://github.com/appium/appium-ios/releases), open a release whose title starts with `appium-webdriveragent@`, and under **Assets** download **Source code (zip)**. Unpack it in Finder. Open `packages` → `webdriveragent` → `WebDriverAgent.xcodeproj` inside the extracted folder. You are using the source ZIP for this Mac setup, not the prebuilt runner ZIP.
+2. Plug in the unlocked iPad. Tap **Trust** on the iPad if asked. In Xcode, select your iPad as the run destination in the top toolbar; don't choose a simulator. On the iPad, turn on **Settings → Privacy & Security → Developer Mode**, then confirm after the restart. If the switch is missing, let Xcode finish pairing with the iPad first; see [Apple's Developer Mode instructions](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device).
+3. For a fresh project: click the blue **WebDriverAgent** project icon in Xcode's left sidebar. Under **TARGETS**, select **WebDriverAgentRunner**, then open **Signing & Capabilities**. Check **Automatically manage signing** and choose your **Personal Team** (or your paid team). If Xcode says the bundle identifier is taken, change it to something unique, such as `com.yourname.WebDriverAgentRunner` with `yourname` replaced. If Xcode flags another target, select that target and follow the signing message there too.
+4. In the top toolbar select the **WebDriverAgentRunner** scheme and the physical iPad. Press **⌘U** (**Product → Test**, not Run). If the iPad asks you to trust the developer, go to **Settings → General → VPN & Device Management**, trust your profile, then press **⌘U** again. Leave Xcode testing; the test keeps WDA running.
+
+## 3. Open the USB connection
+
+In Terminal, run these two commands. The first installs the USB bridge; the second starts it and stays running. Leave that Terminal window open.
 
 ```sh
 brew install libusbmuxd
 iproxy -s 127.0.0.1 8100:8100
 ```
 
-Leave `iproxy` running. In a second Terminal window, check that WDA answers:
+Open a second Terminal window with **⌘N**. Run:
 
 ```sh
 curl -fsS http://127.0.0.1:8100/status
 ```
 
-Look for `"ready": true`. If it doesn't answer, check the cable and Xcode's test log before starting the helper. The proxy doesn't launch WDA. Keep the proxy bound to `127.0.0.1`; WDA is unauthenticated, so avoid running it on an untrusted network.
+You should see JSON containing `"ready": true`. If the connection fails, check that Xcode is still testing on the iPad and `iproxy` is still running. Keep the bridge on `127.0.0.1`; WDA has no password, so avoid leaving it running on untrusted Wi-Fi.
 
-## 3. Run autoplay
+## 4. Start the game helper
 
-Install [Python for macOS from python.org](https://www.python.org/downloads/macos/) so you have Tk. Open Terminal in the extracted launcher bundle folder and run:
+1. In the second Terminal window, type `cd` followed by a space. Drag the **project folder** from Finder into Terminal, then press Return. Run `ls` to check that you can see both `.py` files.
+2. Run the following once. This creates a private Python environment for the helper and installs its dependencies:
 
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install numpy scipy pillow
-```
+   ```sh
+   python3 -m venv .venv
+   .venv/bin/python -m pip install numpy scipy pillow
+   ```
 
-Open a live round on the iPad in **full-screen portrait**. With the game in front, identify it without sending touches:
+3. On the iPad, open an actual round in **full-screen portrait**. Back in Terminal, run:
 
-```sh
-.venv/bin/python blockblast_windows.py --identify
-```
+   ```sh
+   .venv/bin/python blockblast_windows.py --identify
+   ```
 
-Copy the printed game bundle ID into this command:
+   The last line is the game app's identifier. This command doesn't touch the iPad. Keep the game in front and copy that identifier in place of `PASTE_ID_HERE` below (keep the quotes):
 
-```sh
-.venv/bin/python blockblast_windows.py --bundle-id 'PASTE_THE_PRINTED_ID_HERE'
-```
+   ```sh
+   .venv/bin/python blockblast_windows.py --bundle-id 'PASTE_ID_HERE'
+   ```
 
-The helper starts **paused**. Wait for a plan, then click **Pause / resume** or press **Space** with the helper window focused. Watch the first few placements. A `C solver unavailable` notice is expected with the two-file bundle; it falls back to Python.
+4. The helper starts **paused**. Wait until it shows a plan, then click **Pause / resume** or press **Space** with its window focused. Watch the first few moves. If you see `C solver unavailable`, it can still play using the Python solver. If no plan appears, dismiss any menu or tutorial and make sure the whole board and tray are visible.
 
-## Next time
+## Next time and how to stop
 
-Restart the Xcode test and `iproxy`, open the game, and run the launcher with the same bundle ID. [Free Apple Personal Team profiles expire after seven days](https://developer.apple.com/help/account/basics/about-your-developer-account/); rebuild and reinstall the runner in Xcode if the profile expires.
+Reconnect the iPad, restart the Xcode test and `iproxy`, open a round, and run the same `--bundle-id` command from the project folder. You don't need to install the tools again. To stop, pause and close the helper, stop the test in Xcode, then press **Control+C** in the `iproxy` window. [Free Apple signing expires after seven days](https://developer.apple.com/help/account/basics/about-your-developer-account/); run the test again from Xcode to renew and reinstall if it has expired.
 
-This route uses WebDriverAgent screenshots and standard drags, not the faster Linux wired-mirror setup. The launcher passed local checks, but the full macOS/iPad workflow has not been tested live.
+This version uses screenshots and standard drags, not the Linux wired-mirror path. The helper has been checked locally; the full workflow has not been tested live on macOS with an iPad.
