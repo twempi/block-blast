@@ -1088,6 +1088,46 @@ class App:
             self.toggle_pause()
         if 'continuous' in msg:
             self.continuous = msg['continuous']
+        if msg.get('mirror') and self.auto and self.mirror_until is None:
+            self.mirror_until, self.mirror_started = time.monotonic() + 30, False
+            self.send(mirror=(True, 'Starting the iPad mirror. Keep the iPad unlocked…'))
+
+    mirrors = mirror_until = None
+
+    def open_mirror(self):
+        """One step towards an open mirror. True once its window is open and autoplay reads from it."""
+        if mirror_open():
+            if self.stream is None or not self.stream.connected():
+                with video_source(False) as self.stream:
+                    pass
+            return True
+        if time.monotonic() > self.mirror_until:
+            for proc in self.mirrors:
+                proc.terminate()
+            raise OSError('The iPad mirror did not open. Unlock or replug the iPad, then try again.')
+        if not self.mirror_started and not self.auto.paused:
+            self.toggle_pause()
+        if not self.auto.ready():
+            return False  # starting the mirror resets USB: let the current touch finish
+        if self.mirrors and self.mirrors[0].poll() is not None:
+            error = self.mirrors.pop().stderr.read().strip()
+            if self.mirror_started:
+                raise OSError(error or 'The iPad mirror closed.')
+        if not self.mirrors:  # otherwise it's starting, or the previous one is still closing
+            start_mirror(self.mirrors)
+            self.mirror_started = True
+        return False
+
+    def mirror_step(self):
+        try:
+            if not self.open_mirror():
+                return
+            error = ''
+        except Exception as e:
+            log.exception('Mirror launch failed')
+            error = str(e)
+        self.mirror_until = None
+        self.send(mirror=(False, error))
 
     def show_state(self):
         """Always-on autoplay indicator; also catches pauses Autoplay sets itself (misses, failed POSTs)."""
@@ -1130,6 +1170,9 @@ class App:
     def tick(self):
         self.heartbeat = time.monotonic()
         self.capture_ms = self.detect_ms = None
+        if self.mirror_until is not None:
+            self.mirror_step()
+            return self.show_state()
         try:
             reason = self.update()
             self.last_error = None
@@ -1394,6 +1437,10 @@ def mirror_open():
     return any(c['title'] == 'qvh' for c in hypr('clients'))
 
 
+def start_mirror(mirrors):
+    mirrors.append(subprocess.Popen(['mirror-ipad'], stderr=subprocess.PIPE, text=True))
+
+
 def menu(ui, commands, mirrors):
     """The picked mode, or None if the window closed. A mirror started here goes in `mirrors` for the caller to stop."""
     mode, shown = None, None
@@ -1418,7 +1465,7 @@ def menu(ui, commands, mirrors):
         mode = msg.get('mode', mode)
         if msg.get('mirror') and not mirrors and not mirror_open():  # a second mirror would reset the first one's USB
             try:
-                mirrors.append(subprocess.Popen(['mirror-ipad'], stderr=subprocess.PIPE, text=True))
+                start_mirror(mirrors)
             except OSError as e:
                 status(f'Could not start mirror-ipad: {e}', '#ff6b6b')
         if mirrors and mirrors[0].poll() is not None:
@@ -1455,7 +1502,7 @@ if __name__ == '__main__':
         background = '--background' in sys.argv
         with video_source(background) as stream, usb_url() if autoplay and (usb or background) else nullcontext() as url:
             app = App(autoplay, url, ui, commands)
-            app.stream = stream
+            app.stream, app.mirrors = stream, mirrors
             if stream and not isinstance(stream, SwayMirror) and app.auto and app.auto.pts != (834, 1194):
                 raise ValueError('Background autoplay requires the upright 834 × 1194 iPad.')
             with diagnostics(app=app):

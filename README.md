@@ -11,7 +11,7 @@ Choose the guide for the computer connected to your iPad. Both start from scratc
 
 ## Linux: play on a hidden workspace
 
-Open **Block Blast helper** from your app launcher (installed through [nix-inputs](https://github.com/twempi/nix-inputs)), or run `./blockblast.py` from a checkout. Click **Open iPad mirror** and wait for "iPad mirror is open", or start `mirror-ipad` yourself first. A mirror opened from the menu closes with the helper. Pick Manual to check the plan without touches, or Autoplay with WDA running. Once you see a plan, switch workspaces. Keep the game open on the iPad. Return to the helper to pause with Space.
+Open **Block Blast helper** from your app launcher (installed through [nix-inputs](https://github.com/twempi/nix-inputs)), or run `./blockblast.py` from a checkout. Click **Open iPad mirror** and wait for "iPad mirror is open", or start `mirror-ipad` yourself first. In Autoplay, **Launch mirror-ipad** at the bottom right does the same: it pauses autoplay, so press Space once the mirror is open. A mirror opened from the helper closes with it. Pick Manual to check the plan without touches, or Autoplay with WDA running. Once you see a plan, switch workspaces. Keep the game open on the iPad. Return to the helper to pause with Space.
 
 With Sway window capture (`grim -T`), both normal startup and `--background` attach to the existing qvh window by ID. Closing the helper leaves a mirror you started yourself running. Restart the helper if you replace the mirror window.
 

@@ -791,8 +791,9 @@ with (patch.dict(os.environ, SWAYSOCK='test'), patch('blockblast.socket.socket')
         with blockblast.video_source(explicit) as source:
             attached = App(False, None, MagicMock(), None)
             attached.stream = source
-            attached.update()
-            assert attached.track.plan and attached.input_source(attached.win)
+            with patch('time.monotonic', return_value=100):  # a slow machine must not age the frame
+                attached.update()
+                assert attached.track.plan and attached.input_source(attached.win)
             assert grab.call_args.args[0] == ['grim', '-T', 'ipad', '-t', 'ppm', '-']
     with patch('blockblast.os.readlink', return_value='/bin/browser'):
         assert not attached.input_source(attached.win)
@@ -895,5 +896,42 @@ except OSError as e:
     assert str(e) == 'No iPad.'
 else:
     raise AssertionError('a dead mirror must not start autoplay')
+
+# Launching from autoplay pauses, lets the current touch finish, then reads from the new mirror.
+play = App(False, None, MagicMock(), None)
+play.auto, play.mirrors = MagicMock(paused=False), []
+play.auto.ready.return_value = False
+notes = lambda: [m['mirror'] for c in play.ui.stdin.write.call_args_list if 'mirror' in (m := json.loads(c.args[0]))]
+with patch('blockblast.subprocess.Popen') as start, patch('blockblast.mirror_open', return_value=False) as opened, \
+     patch('blockblast.video_source') as source, patch.object(play, 'update') as update, \
+     patch('time.monotonic', return_value=50) as clock:
+    proc = start.return_value
+    proc.poll.return_value = None
+    play.command({'mirror': True}); play.tick()
+    assert play.auto.paused and not start.called
+    play.auto.ready.return_value = True
+    play.tick(); play.command({'mirror': True}); play.tick()
+    start.assert_called_once()
+    update.assert_not_called()
+    opened.return_value = True
+    play.tick(); play.tick()
+    assert play.stream is source.return_value.__enter__.return_value and notes()[-1] == [False, '']
+    update.assert_called_once()
+    # Relaunch while the old mirror is still closing: wait for it, then report the new one's failure.
+    opened.return_value = False
+    play.command({'mirror': True}); play.tick()
+    start.assert_called_once()
+    proc.poll.return_value, proc.stderr.read.return_value = 1, 'No iPad.'
+    play.tick()
+    assert start.call_count == 2
+    play.tick()
+    assert notes()[-1] == [False, 'No iPad.'] and play.mirror_until is None and not play.mirrors
+    # A mirror that never opens is stopped.
+    proc.poll.return_value = None
+    play.command({'mirror': True}); play.tick()
+    clock.return_value = 81
+    play.tick()
+    proc.terminate.assert_called_once()
+    assert 'did not open' in notes()[-1][1]
 
 print('ok')

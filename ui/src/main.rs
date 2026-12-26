@@ -36,6 +36,7 @@ struct Msg {
     board: Option<u64>,
     status: Option<(String, String)>,
     paused: Option<bool>,
+    mirror: Option<(bool, String)>,
 }
 
 #[derive(Default)]
@@ -46,6 +47,7 @@ struct State {
     board: u64,
     status: (String, String),
     paused: Option<bool>, // None: manual mode, no autoplay bar
+    mirror: (bool, String), // starting, message
     closed: bool,
 }
 
@@ -213,7 +215,25 @@ impl eframe::App for App {
             egui::Panel::top("bar").frame(frame).show_separator_line(false).show(ui, |ui| self.bar(ui, paused));
         }
         egui::Panel::bottom("status").frame(frame).show_separator_line(false).show(ui, |ui| {
-            ui.label(egui::RichText::new(&st.status.0).size(14.0).color(hex(&st.status.1)));
+            let status = |ui: &mut egui::Ui| ui.label(egui::RichText::new(&st.status.0).size(14.0).color(hex(&st.status.1)));
+            if st.paused.is_none() {
+                status(ui);
+                return;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (starting, note) = &st.mirror;
+                let text = egui::RichText::new("Launch mirror-ipad").size(14.0).color(FG);
+                let button = egui::Button::new(text).fill(EMPTY).corner_radius(16.0).min_size(Vec2::new(170.0, 32.0));
+                if ui.add_enabled(!starting, button).on_hover_text("Pauses autoplay while the mirror starts").clicked() {
+                    send(json!({ "mirror": true }));
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    status(ui);
+                    if !note.is_empty() {
+                        ui.label(egui::RichText::new(note).size(14.0).color(PAUSE));
+                    }
+                });
+            });
         });
         let frame = frame.inner_margin(egui::Margin::symmetric(GAP as i8 - 8, 12));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| self.plan(ui, &st));
@@ -244,6 +264,7 @@ fn main() -> eframe::Result {
                 if let Some(v) = m.board { st.board = v; }
                 if let Some(v) = m.status { st.status = v; }
                 if m.paused.is_some() { st.paused = m.paused; }
+                if let Some(v) = m.mirror { st.mirror = v; }
                 drop(st);
                 ctx.request_repaint();
             }
