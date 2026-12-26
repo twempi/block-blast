@@ -71,7 +71,7 @@ impl App {
             send(json!({ "mode": mode }));
         };
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() / 2.0 - 120.0);
+            ui.add_space(ui.available_height() / 2.0 - 175.0);
             ui.label(egui::RichText::new("Block Blast helper").size(30.0).strong().color(FG));
             ui.add_space(6.0);
             ui.label(egui::RichText::new("How do you want to play?").size(15.0).color(MUTED));
@@ -89,11 +89,19 @@ impl App {
             if big(ui, "Autoplay  (A)", "Play the plan on the iPad over USB", "A") {
                 pick(st, "auto");
             }
+            ui.add_space(10.0);
+            if big(ui, "Open iPad mirror  (I)", "Show the iPad's screen over USB first", "I") {
+                send(json!({ "mirror": true }));
+            }
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(&st.status.0).size(14.0).color(hex(&st.status.1)));
         });
         if ui.input(|i| i.key_pressed(Key::M)) {
             pick(st, "manual");
         } else if ui.input(|i| i.key_pressed(Key::A)) {
             pick(st, "auto");
+        } else if ui.input(|i| i.key_pressed(Key::I)) {
+            send(json!({ "mirror": true }));
         }
     }
 
@@ -213,7 +221,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
-    let state = Arc::new(Mutex::new(State { status: ("Starting…".into(), "#9aa1c4".into()), ..Default::default() }));
+    let state = Arc::new(Mutex::new(State { status: (String::new(), "#9aa1c4".into()), ..Default::default() }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Block Blast helper") // blockblast.py skips this exact title when it looks for the game

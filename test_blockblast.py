@@ -3,7 +3,7 @@
 Fixtures are real frames from blockblast.co (headless screenshots with DOM ground truth, and live grabs of
 Edward's window), and block-blast.app, colorblock.cc, blockblastonline.com, blockblast.co's challenge banner and
 gold theme, Edward's iPad mirrored with UxPlay, and Jungle Blocks (boards read by eye)."""
-import glob, gzip, json, os
+import glob, gzip, json, os, tempfile
 import numpy as np
 from blockblast import C_SOLVER, NO_STREAK, Tracker, best, clear_bonus, drop, find_board, fits, grow, off_grid, parse_ppm, placements, read_board, read_tray, settled_board, solve, step
 
@@ -134,6 +134,12 @@ t.update((b, (bar3,)), 1.1)  # pair picked up: still no re-plan
 assert t.pieces == [bar3, pair] and t.update((b, (bar4,)), 1.13) and t.pieces == [bar4]
 # Late arrivals can still finish a partial tray without replacing a settled shape.
 assert t.update((b, (bar4, pair)), 2) and t.pieces == [bar4, pair]
+# An earlier board with a replacement tray must settle, not rewind to pieces that are gone.
+t = Tracker()
+t.update((0, (dot, pair, L)), 0)
+assert t.update((t.boards()[1], ()), 1) and t.k == 1
+assert not t.update((0, (bar4,)), 2) and t.k == 1
+assert t.update((0, (bar4,)), 2.3) and t.pieces == [bar4]
 # a piece in hand over the board (Jungle draws it plus a ghost under it) isn't taken for a drop while it shows
 t = Tracker()
 t.update((0, (bar3, pair)), 0)
@@ -210,6 +216,11 @@ for wrong in ((634, 318, 279, (17, 17, 12)), (714, 305, 248, (17, 17, 12))):
 glow = parse_ppm(gzip.open(f'{HERE}/fixtures/glow/jungle-line-clear.ppm.gz').read())
 assert find_board(glow, (352, 319, 561, (17, 17, 12))) is None
 assert find_board(glow) is not None  # with no earlier board (fresh start) a smaller one is still allowed
+# sunbeams brighten the empty cells after a dark moment set the empty colour: the board is still there
+beams = parse_ppm(gzip.open(f'{HERE}/fixtures/glow/jungle-sunbeams.ppm.gz').read())
+lit = find_board(beams, (214, 236, 419, (17, 17, 9)))
+assert lit and lit[:3] == (214, 236, 419), lit
+assert read_board(beams, lit) == bits(['.....#..', '.....#..', '##......', '####....', '##......', '........', '..#.....', '........']), hex(read_board(beams, lit))
 # while a glow hides the board in its own window, the other windows aren't grabbed and full-searched every frame
 app.box, app.win, app.lost, grabs = (352, 319, 561, (17, 17, 12)), game, False, []
 with patch('blockblast.game_windows', return_value=[game, preview]), patch('blockblast.grab', side_effect=lambda *w: grabs.append(w) or glow), patch.object(app, 'status'):
@@ -248,6 +259,21 @@ with (patch('blockblast.game_windows', return_value=[game]), patch('blockblast.g
     tiger.update()
     assert tiger.track.last_board == bottom and not act.called
 
+# A wide cached grid picks up foliage and masks the entire right column after a clear.
+shot = parse_ppm(gzip.open(f'{HERE}/fixtures/jungle-stall-0f8e5.ppm.gz').read())
+replay = App.__new__(App)
+replay.win, replay.box, replay.track, replay.lost = game, (310, 356, 662, (13, 13, 6)), Tracker(), False
+before = 0xc0404000004040c0
+zig = piece(0, (0, 1), (1, 0), (1, 1), (2, 0))
+replay.track.update((before, (zig,)), 0)
+replay.auto = Autoplay.__new__(Autoplay)
+replay.auto.sent = before, zig[1], 2, 6, 1
+replay.auto.refill_board = replay.track.boards()[-1]
+with (patch('blockblast.game_windows', return_value=[game]), patch('blockblast.grab', return_value=shot),
+      patch('blockblast.visible_clients', return_value=[]), patch.object(replay, 'draw')):
+    replay.update()
+assert replay.track.board == 0x8000000080800080 and len(replay.track.pieces) == 3
+
 # Never let iproxy pick a different device when the cable is unplugged.
 with patch('blockblast.subprocess.check_output', return_value='one\ntwo\n'), patch('blockblast.subprocess.Popen') as spawn:
     try:
@@ -271,8 +297,8 @@ class WDA(BaseHTTPRequestHandler):
         data = b'{"sessionId":"test","value":{"width":834,"height":1194}}'
         if body.get('profileActions'):
             if self.path.endswith('/wda/directDrag'):
-                assert body == dict(x0=120, y0=900, x1=630, y1=135, width=834, height=1194,
-                                    pickup=60, travel=160, hold=60, profileActions=True)
+                assert body == dict(x0=123, y0=903, x1=632, y1=137, width=834, height=1194,
+                                    pickup=70, travel=185, hold=70, profileActions=True)
             else:
                 assert self.path.endswith('/actions')
             data = b'{"value":{"handler":0.1,"coordinates":0.02}}'
@@ -303,10 +329,30 @@ with ThreadingHTTPServer(('127.0.0.1', 0), WDA) as server:
             assert timing['coordinates'] == .02 and timing['roundtrip'] >= 0
             assert abs(timing['outside'] + timing['handler'] - timing['roundtrip']) < .001
         with patch.dict(os.environ, WDA_PROFILE='1', WDA_DIRECT='1'), patch('builtins.print') as log:
-            client.drag(np.zeros((1194, 834, 3), np.uint8), (120, 900), (630, 135))
+            with patch('random.randint', side_effect=lambda lo, hi: hi):
+                client.drag(np.zeros((1194, 834, 3), np.uint8), (120, 900), (630, 135))
             client.pending.result(timeout=2)
             assert client.ready() and requests[-1][1] == '/session/test/wda/directDrag'
             assert json.loads(log.call_args.args[1])['direct'] is True
+        # A completed request alone is not a confirmed move. Keep results separate by route.
+        with tempfile.TemporaryDirectory() as folder, blockblast.diagnostics(folder), \
+             patch.dict(os.environ, WDA_PROFILE='1'), patch('builtins.print'), patch('random.randint', side_effect=lambda lo, hi: hi):
+            for direct, outcome in [('0', 'target'), ('1', 'miss'), ('0', 'unknown')]:
+                os.environ['WDA_DIRECT'] = direct
+                client.misses = 0
+                client.paused = False
+                client.drag(np.zeros((1194, 834, 3), np.uint8), (120, 900), (630, 135))
+                client.pending.result(timeout=2)
+                assert client.ready()
+                client.sent, client.expected, client.paused = (0, ((0, 0),), 0, 0, 1), 1, True
+                observed = Tracker()
+                observed.update(({'target': 1, 'miss': 0, 'unknown': 3}[outcome], (dot,)), 2)
+                for now in (2.1, 4, 5):
+                    client.act(observed, frame, box, (), {}, now)
+            records = [line for line in open(os.path.join(folder, 'incidents.log')) if 'Move:' in line]
+            assert len(records) == 3, records
+            for line, route, outcome in zip(records, ('w3c', 'direct', 'w3c'), ('target', 'miss', 'unknown')):
+                assert f'route={route} result={outcome}' in line and 'roundtrip_ms=' in line and 'resolve_ms=3000' in line
         client.conn.close()
     finally:
         server.shutdown()
@@ -330,7 +376,7 @@ with patch.object(finger, 'wda', side_effect=lambda *args: release.wait(3)):
                   patch.object(finger, 'ready', side_effect=lambda: read.called),
                   patch('blockblast.read_board', return_value=123), patch('blockblast.off_grid', return_value=0)):
                 app.update()
-                assert not track.called  # reply came during capture, but the board is off plan
+                assert not track.called and not read.called  # off-plan pre-response frame: skip tray detection
     app.auto = None
     release.set()
     assert finger.pending.result(timeout=1) and finger.ready()
@@ -343,30 +389,30 @@ with patch.object(finger, 'wda', side_effect=OSError('offline')):
         assert finger.paused and finger.pending is None
     else:
         raise AssertionError('lost WDA failure')
-with patch.object(finger, 'wda') as send:
+with patch.object(finger, 'wda') as send, patch('random.randint', side_effect=lambda lo, hi: lo):
     finger.drag(np.zeros((200, 200, 3)), (10, 190), (110, 90))
     finger.pending.result(timeout=1)
     assert finger.ready()
 moves = [m for m in send.call_args.args[1]['actions'][0]['actions'] if m['type'] == 'pointerMove']
-assert sum(m['duration'] for m in moves) == 160
-assert send.call_args.args[1]['actions'][0]['actions'][2] == {'type': 'pause', 'duration': 60}
-assert [(m['x'], m['y']) for m in moves] == [(10, 190), (110, 90)]
+assert [m['duration'] for m in moves] == [0, 145]
+assert [m['duration'] for m in send.call_args.args[1]['actions'][0]['actions'] if m['type'] == 'pause'] == [45, 45]
+assert [(m['x'], m['y']) for m in moves] == [(7, 187), (108, 88)]
 
 finger.misses = 1
-with patch.object(finger, 'wda') as send:
+with patch.object(finger, 'wda') as send, patch('random.randint', side_effect=lambda lo, hi: hi):
     finger.drag(np.zeros((200, 200, 3)), (10, 190), (110, 90))
     finger.pending.result(timeout=1)
     assert finger.ready()
 retry = [m for m in send.call_args.args[1]['actions'][0]['actions'] if m['type'] == 'pointerMove']
-assert sum(m['duration'] for m in retry) == 250
-assert [(m['x'], m['y']) for m in retry] == [(m['x'], m['y']) for m in moves]
+assert [m['duration'] for m in retry] == [0, 280]
+assert abs(retry[0]['x'] - 10) <= 3 and abs(retry[-1]['y'] - 90) <= 2
 
-with patch.dict(os.environ, WDA_DIRECT='1'), patch.object(finger, 'wda') as send:
+with patch.dict(os.environ, WDA_DIRECT='1'), patch.object(finger, 'wda') as send, patch('random.randint', side_effect=lambda lo, hi: hi):
     finger.drag(np.zeros((200, 200, 3)), (10, 190), (110, 90))
     finger.pending.result(timeout=1)
     assert finger.ready() and send.call_count == 1
-    assert send.call_args.args[1] == dict(x0=10, y0=190, x1=110, y1=90, width=200, height=200,
-                                          pickup=80, travel=250, hold=60)
+    assert send.call_args.args[1] == dict(x0=13, y0=193, x1=112, y1=92, width=200, height=200,
+                                          pickup=95, travel=280, hold=70)
 
 # autoplay: drags the planned piece, then learns from where it really landed
 blockblast.CONF = f"{os.environ.get('TMPDIR', '/tmp')}/blockblast-autoplay-test.json"
@@ -375,22 +421,40 @@ auto.sent, auto.misses, auto.paused, auto.off = None, 0, False, [0.0, 2.0]
 auto.drag = lambda a, start, end: drags.append((start, end))
 t, dot, img = Tracker(), piece(0, (0, 0)), np.zeros((100, 80, 3), np.uint8)
 t.update((board, (dot,)), 0.0)
-assert auto.act(t, img, (0, 0, 80), (dot,), {0: (40, 90)}, 0.1) is None and not drags  # just planned: wait
+with patch('random.random', return_value=.019) as roll, patch('random.uniform', side_effect=lambda lo, hi: hi):
+    for now in (.1, .5, .87):
+        auto.act(t, img, (0, 0, 80), (dot,), {0: (40, 90)}, now)
+        assert not drags and auto.think_until == .5  # settle starts after the thinking pause
+    roll.assert_called_once()
 auto.act(t, img, (0, 0, 80), (dot,), {0: (40, 90)}, 1.0)
 assert drags == [((40, 90), (35, 95))], drags  # to the gap (7, 3), finger 2 cells below its centre
 auto.misses = 1  # late landing on the retry must not trigger a pause
 t.update((board | 1 << 6 * 8 + 3, ()), 3.6)  # it landed a row high, at (6, 3)
 auto.act(t, img, (0, 0, 80), (), {}, 3.7)
 assert auto.sent and auto.misses == 1
-auto.act(t, img, (0, 0, 80), (), {}, 3.9)
+with tempfile.TemporaryDirectory() as folder, blockblast.diagnostics(folder):
+    auto.act(t, img, (0, 0, 80), (), {}, 3.9)
+    assert 'target=(7, 3) landed=(6, 3)' in open(os.path.join(folder, 'incidents.log')).read()
 assert auto.misses == 0
 assert auto.off == [0.0, 2.5] and json.load(open(blockblast.CONF)) == auto.off and not auto.sent, auto.off
-# Jungle Blocks: at +3 the teal bar aimed at row 3 landed on row 4 instead.
-auto.off = [0.0, 3.0]
+# A fresh calibration from +3: the teal bar aimed at row 3 landed on row 4 instead.
+auto.off, auto.calibrated = [0.0, 3.0], False
 auto.sent = board, ((0, 0), (0, 1)), 3, 6, 1.0
 t.update((board | (3 << (4 * 8 + 6)), ()), 2.0)
 auto.act(t, img, (0, 0, 80), (), {}, 2.4)
 assert auto.off == [0.0, 2.5], auto.off
+# One low landing at 18:58:17 moved every subsequent release half a cell high.
+with patch.object(Autoplay, 'wda', side_effect=[{'sessionId': 'test'}, {'value': {'width': 834, 'height': 1194}}]):
+    calibrated = Autoplay('http://localhost:8100')
+calibrated.paused = True
+tee = ((0, 0), (0, 1), (0, 2), (1, 1))
+low, correct = 0x9880b0005039c700, 0x9880b00040110000
+for i, result in enumerate((low, correct, low, low)):
+    calibrated.sent = 0x9880b0004001c700, tee, 1, 3, 0
+    observed = Tracker()
+    observed.update((result, (dot,)), 1)
+    calibrated.act(observed, img, (0, 0, 80), (dot,), {}, 2)
+    assert calibrated.off == json.load(open(blockblast.CONF)) == [0.0, 2.0 if i == 3 else 2.5]
 # two drags that never land pause it instead of dragging forever
 auto.sent = board, ((0, 0),), 7, 3, 0.0
 t2 = Tracker(); t2.update((board, (dot,)), 0.0)
@@ -401,6 +465,16 @@ assert 'missed' in auto.act(t2, img, (0, 0, 80), (dot,), {0: (40, 90)}, 6.0)
 import queue
 from unittest.mock import MagicMock
 ui = MagicMock()
+# Without a cached box, a glow can look like a tiny board even in a full-size mirror.
+transition = App(False, None, MagicMock(), None)
+transition.auto = Autoplay.__new__(Autoplay)
+transition.auto.pts = (834, 1194)
+with (patch('blockblast.game_windows', return_value=[game]), patch('blockblast.grab', return_value=glow),
+      patch.object(transition, 'tray', wraps=transition.tray) as scan, patch('blockblast.visible_clients', return_value=[])):
+    assert transition.update() == 'no-board' and transition.box is None and not scan.called
+    with patch('blockblast.grab', return_value=frame):
+        transition.update()
+        assert transition.box == find_board(frame) and scan.called
 sent = lambda: [json.loads(c.args[0]) for c in ui.stdin.write.call_args_list]
 with patch('blockblast.Autoplay', return_value=auto):
     window = blockblast.App(True, None, ui, queue.Queue())
@@ -421,6 +495,46 @@ with patch('blockblast.Autoplay', return_value=auto):
     with patch.object(window, 'tick') as tick:
         window.run()  # the window closing ends the loop
     assert not auto.paused and not tick.called
+    auto.think_until = .5
+    with patch.object(window, 'tick'), patch('time.monotonic', return_value=.25), \
+         patch.object(window.commands, 'get', side_effect=[queue.Empty, {'pause': True}, None]) as get:
+        window.run()
+        assert get.call_args_list[1].kwargs['timeout'] == .25 and auto.paused
+    # Back off while paused, lost or early in a request. Don't sleep past the next capture.
+    auto.think_until = 0
+    for auto.paused, window.lost, wait, low, high in (
+            (True, False, None, .08, .15), (False, True, None, .08, .15),
+            (False, False, .8, .02, .03), (False, False, .012, .011, .0121),
+            (False, False, None, .004, .007)):
+        auto.pending = MagicMock() if wait else None
+        if auto.pending:
+            auto.pending.done.return_value = False
+            auto.capture_at = 1 + wait
+        with patch.object(window, 'tick'), patch('time.monotonic', return_value=1), \
+             patch.object(window.commands, 'get', side_effect=[queue.Empty, None]) as get:
+            window.run()
+            assert low <= get.call_args.kwargs['timeout'] <= high, get.call_args
+with tempfile.TemporaryDirectory() as folder, blockblast.diagnostics(folder, app=window, timeout=.1):
+    import time
+    with patch.object(window, 'update', side_effect=TimeoutError('test capture')):
+        window.tick(); window.tick()
+    with patch.object(window, 'update', side_effect=lambda: time.sleep(.35)):
+        window.tick()
+    events = open(os.path.join(folder, 'incidents.log')).read()
+    assert events.count('TimeoutError: test capture') == 1, events
+    assert events.count('Loop stalled') == 1 and 'in tick' in events, events
+with tempfile.TemporaryDirectory() as folder, blockblast.diagnostics(folder), \
+     patch.object(window, 'update'), patch('blockblast.time.monotonic', return_value=100) as clock:
+    auto.paused = True
+    window.tick()
+    clock.return_value = 150
+    window.tick()
+    assert not os.path.getsize(os.path.join(folder, 'incidents.log'))
+    auto.paused = False
+    window.tick()
+    clock.return_value = 170
+    window.tick(); window.tick()
+    assert open(os.path.join(folder, 'incidents.log')).read().count('Autoplay idle') == 1
 os.remove(blockblast.CONF)
 
 bars = tuple((i, tuple((0, c) for c in range(n)), '#ffffff') for i, n in enumerate((5, 3)))
@@ -436,7 +550,9 @@ assert t.update((0, bars), 5) and t.k == 0 and t.combo == (1, 0)
 auto.sent, auto.paused = None, False
 drags.clear()
 centres = {0: (20, 90), 1: (60, 90)}
-auto.act(t, img, (0, 0, 80), bars, centres, 6)
+with patch('random.random', return_value=.02):
+    auto.act(t, img, (0, 0, 80), bars, centres, 6)
+    assert not auto.think_until
 remaining = (t.plan[1][0],)
 for now, tray in [(6.4, bars), (6.41, remaining)]:
     t.update((t.boards()[1], tray), now)
@@ -449,6 +565,158 @@ for now, x in [(7, 10), (7.08, 30), (7.16, 30)]:
     t.update((0, refill), now)
     auto.act(t, img, (0, 0, 80), refill, {**centres, 2: (x, 90)}, now)
     assert len(drags) == (3 if now == 7.16 else 2), drags
+
+# Replay the 17:40 clear: an empty animation frame must not replace the real landing.
+client = {'title': 'qvh', 'class': '', 'at': game[:2], 'size': game[2:]}
+hidden = App(False, None, MagicMock(), None)
+hidden.auto = Autoplay.__new__(Autoplay)
+browser = dict(client, title='Block Blast', at=preview[:2])
+with patch('blockblast.visible_clients', return_value=[browser]) as windows, patch('blockblast.grab', return_value=frame) as capture:
+    assert hidden.update() == 'no-board' and not capture.called
+    assert blockblast.game_windows() == [preview]
+    windows.return_value = [browser, client]
+    assert blockblast.game_windows(mirrors_only=True) == [game]
+    stream = {**client, 'title': 'iPad — WDA MJPEG', 'class': 'mpv'}
+    windows.return_value = [dict(browser, title=stream['title']), dict(stream, title='movie'), stream]
+    assert blockblast.game_windows(mirrors_only=True) == [game]
+    assert blockblast.game_windows()[0] == game
+window = App(False, None, MagicMock(), None)
+window.auto = auto
+auto.sent, auto.paused, auto.misses = None, False, 0
+window.track.update((before, (zig,)), 0)
+drags.clear()
+with (patch('blockblast.visible_clients', return_value=[client]), patch('blockblast.grab', return_value=shot),
+      patch('blockblast.time.monotonic', return_value=1) as clock, patch('random.random', return_value=.5)):
+    auto.act(window.track, shot, (310, 356, 662), (zig,), {0: (400, 1300)}, 1)
+    assert auto.sent[:4] == (before, zig[1], 2, 6)
+    with patch('blockblast.read_board', return_value=0), patch('blockblast.off_grid', return_value=0):
+        for clock.return_value in (2, 2.35, 2.55):
+            window.update()
+        assert window.track.last_board == before and auto.sent and len(drags) == 1
+    # A persistent bad cached read needs a fresh grid check, not a timeout-based acceptance.
+    clock.return_value = 2.8
+    with patch('blockblast.read_board', side_effect=[0, 0x8000000080800080]), patch('blockblast.off_grid', return_value=0):
+        window.update()
+    assert window.track.last_board != 0 and len(drags) == 1
+    for clock.return_value in (2.9, 3.0):
+        window.update()
+        if len(drags) == 2:
+            break
+    assert window.track.combo == (1, 0) and len(drags) == 2 and auto.sent[0] == 0x8000000080800080
+
+# Rejected rescans can't keep extending the same clear. Reacquire without replaying the drag.
+replay = App(False, None, MagicMock(), None)
+replay.auto = auto
+replay.track.update((before, (zig,)), 0)
+auto.sent = None
+drags.clear()
+with (patch('blockblast.visible_clients', return_value=[client]), patch('blockblast.grab', return_value=shot),
+      patch('blockblast.time.monotonic', return_value=1) as clock, patch('random.random', return_value=.5),
+      patch('blockblast.log.warning') as warning):
+    auto.act(replay.track, shot, (310, 356, 662), (zig,), {0: (400, 1300)}, 1)
+    with patch('blockblast.read_board', return_value=0xff), patch('blockblast.off_grid', return_value=0):
+        for clock.return_value in (2, 2.8):
+            assert replay.update() == 'clear'  # a complete row still on screen isn't a settled board
+        assert replay.detect_ms is not None
+    with patch('blockblast.read_board', return_value=0), patch('blockblast.off_grid', return_value=1):
+        for clock.return_value in (3.6, 4.4):
+            assert replay.update() == 'clear'
+        for clock.return_value in (5, 6):
+            assert replay.update() == 'recovering'
+        assert replay.box is None and replay.track.last_board == before and len(drags) == 1
+        assert sum('Clear timeout' in c.args[0] for c in warning.call_args_list) == 1
+    for clock.return_value in (6.1, 6.15, 6.18):
+        with patch('blockblast.off_grid', return_value=int(clock.return_value == 6.15)):
+            assert replay.update() == 'recovering' and len(drags) == 1
+    for clock.return_value in (6.2, 6.3, 6.8):
+        replay.update()
+        if len(drags) == 2:
+            break
+    assert len(drags) == 2 and auto.sent[0] == 0x8000000080800080 and replay.track.combo == (1, 0)
+
+# A cropped capture must keep full-window coordinates, including with a nonzero window origin.
+region = App(False, None, MagicMock(), None)
+mirror_win = [50, 90, shot.shape[1], shot.shape[0]]
+mirror_client = dict(client, at=mirror_win[:2], size=mirror_win[2:])
+region.auto = Autoplay.__new__(Autoplay)
+region.auto.paused, region.auto.pts, region.auto.misses = False, (834, 1194), 0
+region.auto.drag = MagicMock()
+def crop_frame(x, y, w, h):
+    return shot[y-90:y-90+h, x-50:x-50+w]
+
+with (patch('blockblast.sys.platform', 'linux'), patch('blockblast.visible_clients', return_value=[mirror_client]),
+      patch('blockblast.grab', side_effect=crop_frame) as capture, patch('random.random', return_value=.5),
+      patch('blockblast.time.monotonic', return_value=1) as clock):
+    region.update()
+    assert capture.call_args.args == tuple(mirror_win)
+    original = region.box
+    points = region.tray_cache[2][1]
+    (i, cells, _), row, col, *_ = region.track.plan[0]
+    clock.return_value = 2
+    region.update()
+    x, y, w, h = capture.call_args.args
+    assert w * h < shot.shape[0] * shot.shape[1] / 2 and region.box == original
+    image, pickup, release_point = region.auto.drag.call_args.args
+    assert image.shape == shot.shape and pickup == points[i]
+    assert release_point == target(original, row, col, cells, region.auto.off)
+    region.continuous = True
+    region.update()
+    assert capture.call_args.args[2] < mirror_win[2] and capture.call_args.args[3] == mirror_win[3]
+    capture.side_effect = [np.zeros((8, 8, 3), np.uint8), shot]
+    region.update()
+    assert capture.call_args.args == tuple(mirror_win) and region.box == original
+    capture.side_effect = [np.zeros_like(crop_frame(*capture.call_args_list[-2].args)), shot]
+    region.update()
+    assert capture.call_args.args == tuple(mirror_win) and region.box == original
+
+# A mid-tray clear can chain once the remaining piece stops moving.
+t = Tracker()
+t.combo = (3, 2)
+t.update((board, (dot, pair)), 0)
+auto.sent = None
+drags.clear()
+with patch('random.random', return_value=.5):
+    auto.act(t, img, (0, 0, 80), (dot, pair), {0: (20, 90), 2: (60, 90)}, 1)
+    for now, x in ((2, 20), (2.05, 30), (2.1, 30)):
+        t.update((0, (pair,)), now)
+        auto.act(t, img, (0, 0, 80), (pair,), {2: (x, 90)}, now)
+        assert len(drags) == (2 if now == 2.1 else 1)
+
+# A missing target on an unchanged board needs a stable replacement tray and a fresh scan.
+window.track = Tracker()
+window.track.combo = (2, 1)
+window.track.update((0x8000000080800080, (zig,)), 0)
+auto.sent = None
+drags.clear()
+with (patch('blockblast.visible_clients', return_value=[client]), patch('blockblast.grab', return_value=shot),
+      patch('blockblast.time.monotonic') as clock, patch('random.random', return_value=.5),
+      patch('blockblast.find_board', wraps=find_board) as scan):
+    for clock.return_value, auto.paused in ((1, False), (3, True), (4, False), (4.4, False)):
+        window.update()
+        assert window.track.pieces == [zig] and not drags
+    scan.reset_mock()
+    clock.return_value = 6
+    window.update()
+    assert len(window.track.pieces) == 3 and window.track.combo == (2, 1) and not drags
+    assert scan.call_count == 2 and len(scan.call_args.args) == 1
+    clock.return_value = 6.5
+    window.update()
+    assert len(drags) == 1 and auto.sent[0] == 0x8000000080800080
+
+# A short tray alone isn't a new deal. Include the reason and stage timings in the idle report.
+auto.sent, auto.idle_since = None, 0
+held = window.track.plan[0][0]
+rest = tuple(p for p in window.track.pieces if p != held)
+with (tempfile.TemporaryDirectory() as folder, blockblast.diagnostics(folder),
+      patch('blockblast.visible_clients', return_value=[client]), patch('blockblast.grab', return_value=shot),
+      patch.object(window, 'tray', return_value=(rest, {p[0]: (20, 90) for p in rest})),
+      patch('blockblast.time.monotonic', return_value=16) as clock):
+    window.tick()
+    clock.return_value = 20
+    window.tick()
+    events = open(os.path.join(folder, 'incidents.log')).read()
+    assert len(drags) == 1 and window.track.plan[0][0] == held
+    assert all(k in events for k in ('reason=missing-piece', 'box=', 'expected=', 'capture_ms=', 'detect_ms=', 'solve_ms=', 'input_ms=')), events
 
 t = Tracker(); t.update((0, bars), 0)
 with patch('blockblast.solve', side_effect=AssertionError('invalid tray reached solver')):
@@ -510,6 +778,27 @@ with patch.dict(os.environ, SWAYSOCK='test'), patch('blockblast.socket.socket') 
     view, = blockblast.sway_clients()
     assert view['at'] + view['size'] == [855, 26, 849, 1038], view
 
+# The usual mirror-first launch must attach to qvh even on a hidden workspace.
+body = json.dumps(dict(node, visible=False, foreign_toplevel_identifier='ipad')).encode()
+with (patch.dict(os.environ, SWAYSOCK='test'), patch('blockblast.socket.socket') as sock,
+      patch('blockblast.os.readlink', return_value='/bin/.qvh-wrapped'),
+      patch('blockblast.subprocess.check_output', return_value=gzip.open(f'{HERE}/fixtures/jungle-a.ppm.gz').read()) as grab,
+      patch('blockblast.visible_clients', side_effect=AssertionError)):
+    os.environ.pop('HYPRLAND_INSTANCE_SIGNATURE', None)
+    sock.return_value.__enter__.return_value.recv.return_value = b'i3-ipc' + blockblast.struct.pack('=II', len(body), 4) + body
+    assert not sway_clients()
+    for explicit in (False, True):
+        with blockblast.video_source(explicit) as source:
+            attached = App(False, None, MagicMock(), None)
+            attached.stream = source
+            attached.update()
+            assert attached.track.plan and attached.input_source(attached.win)
+            assert grab.call_args.args[0] == ['grim', '-T', 'ipad', '-t', 'ppm', '-']
+    with patch('blockblast.os.readlink', return_value='/bin/browser'):
+        assert not attached.input_source(attached.win)
+        with blockblast.video_source(False) as source:
+            assert source is None
+
 # Real label crops in a letterboxed mirror; never send a touch to the device.
 client = {'title': 'qvh', 'class': '', 'at': [0, 0], 'size': [500, 597]}
 pad = np.zeros((597, 500, 3), np.uint8)
@@ -519,7 +808,7 @@ window.auto = finger
 with np.load(f'{HERE}/jungle-buttons.npz') as labels, patch('blockblast.visible_clients', return_value=[client]), \
      patch('blockblast.grab', return_value=pad), patch('blockblast.find_board', return_value=None), \
      patch.object(finger, 'wda') as post:
-    for name, x, y, target_y in [('finished', 169, 483, 986), ('again', 168, 404, 819), ('start', 176, 460, 940)]:
+    for name, x, y, target_y in [('finished', 169, 483, 986), ('start', 176, 460, 940)]:
         pad[:] = 0
         h, w = labels[name].shape[:2]
         pad[y:y+h, 41+x:41+x+w] = labels[name]
@@ -532,16 +821,79 @@ with np.load(f'{HERE}/jungle-buttons.npz') as labels, patch('blockblast.visible_
         client['title'] = 'qvh'
         with (patch('blockblast.game_windows', return_value=[[0, 0, 10, 10], [0, 0, 500, 597]]),
               patch('blockblast.grab', side_effect=lambda *rect: pad if rect[2] == 500 else pad[:10, :10])):
-            for _ in range(4):
+            with patch('time.monotonic', return_value=10) as clock:
+                window.update(); window.update()
+                post.assert_not_called()
+                clock.return_value = 11
                 window.update()
-        if name == 'again':
-            post.assert_not_called()
-            assert 'manually' in window.sent['status'][0]
-            continue
+                window.update()
         post.assert_called_once()
         move = post.call_args.args[1]['actions'][0]['actions'][0]
-        assert (move['x'], move['y']) == (417, target_y)
+        assert abs(move['x'] - 417) <= 14 and abs(move['y'] - target_y) <= 5
+        assert 45 <= post.call_args.args[1]['actions'][0]['actions'][2]['duration'] <= 70
         post.reset_mock()
     assert window.track.plan is None
+
+# A hidden mirror needs neither a visible client nor a desktop screenshot.
+from qvh_frames import Frames
+stream = Frames()
+hidden = App(False, None, MagicMock(), None)
+hidden.stream = stream
+with patch('blockblast.visible_clients', side_effect=AssertionError), patch('blockblast.grab', side_effect=AssertionError), \
+     patch('time.monotonic', return_value=20) as clock:
+    stream.latest = (20, parse_ppm(gzip.open(f'{HERE}/fixtures/jungle-a.ppm.gz').read()))
+    hidden.update()
+    assert hidden.track.plan and hidden.input_source(hidden.win)
+    assert hidden.update() == 'waiting-frame'
+    clock.return_value += 1
+    assert not hidden.input_source(hidden.win)
+    assert hidden.update() == 'stale-stream'
+    stream.latest = None
+    assert not hidden.input_source(hidden.win)
+
+# Near-black empty tiles after YUV conversion must not merge into black side bars.
+dark = parse_ppm(gzip.open(f'{HERE}/fixtures/jungle-stall-84d33.ppm.gz').read())
+dark = np.maximum(dark.astype(np.int16) - 4, 0).astype(np.uint8)
+hidden = App(False, None, MagicMock(), None)
+hidden.stream = stream
+hidden.auto = Autoplay.__new__(Autoplay)
+hidden.auto.paused, hidden.auto.pts, hidden.auto.misses = False, (834, 1194), 0
+hidden.auto.drag = MagicMock()
+with patch('time.monotonic', return_value=30) as clock, patch('random.random', return_value=.5), \
+     patch('blockblast.visible_clients', side_effect=AssertionError):
+    stream.latest = (30, dark)
+    hidden.update()
+    assert hidden.track.plan and hidden.track.board == bits(json.load(open(f'{HERE}/fixtures/jungle-stall-84d33.json'))['rows'])
+    clock.return_value = 31
+    stream.latest = (31, dark)
+    hidden.update()
+    hidden.auto.drag.assert_called_once()
+    clock.return_value = 32
+    assert hidden.update() == 'stale-stream' and hidden.auto.paused
+    hidden.auto.drag.assert_called_once()
+
+# The menu starts one mirror, holds the picked mode until its window opens, and reports a failed start.
+def run_menu(messages, opened, exit_code=None, error='', popen=None):
+    ui, mirrors, proc = MagicMock(), [], MagicMock()
+    proc.poll.return_value, proc.stderr.read.return_value = exit_code, error
+    commands = MagicMock()
+    commands.get.side_effect = messages
+    with patch('blockblast.subprocess.Popen', side_effect=popen, return_value=proc) as start, \
+         patch('blockblast.mirror_open', side_effect=opened):
+        mode = blockblast.menu(ui, commands, mirrors)
+    return mode, mirrors, start.call_count, [json.loads(c.args[0])['status'][0] for c in ui.stdin.write.call_args_list]
+
+mode, mirrors, starts, shown = run_menu([{'mirror': True}, {'mirror': True}, {'mode': 'auto'}, queue.Empty], [False] * 4 + [True])
+assert mode == 'auto' and starts == len(mirrors) == 1 and len(shown) == 2, (mode, starts, shown)
+assert run_menu([{'mode': 'manual'}], [])[::2] == ('manual', 0)
+assert run_menu([{'mirror': True}, None], [True, True])[:3] == (None, [], 0)  # already open: don't start a second
+assert run_menu([{'mirror': True}, None], [False], 1, 'No iPad.')[1:] == ([], 1, ['No iPad.'])
+assert 'mirror-ipad' in run_menu([{'mirror': True}, None], [False, False], popen=FileNotFoundError('missing'))[3][0]
+try:
+    run_menu([{'mode': 'auto', 'mirror': True}], [False], 1, 'No iPad.')
+except OSError as e:
+    assert str(e) == 'No iPad.'
+else:
+    raise AssertionError('a dead mirror must not start autoplay')
 
 print('ok')

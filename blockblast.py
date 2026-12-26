@@ -4,7 +4,8 @@ pieces in whatever colours that site uses, and shows the best order and spots in
 Run: ./blockblast.py   (asks Manual or Autoplay; Autoplay forwards WDA over the iPad cable with WDA_PROFILE=1)
 Flags skip the menu: --manual, or --autoplay (also play the plan on the mirrored iPad through WebDriverAgent; Space pauses)
 Enable continuous play in the helper window to tap Start, Finished, and Play Again on the mirrored iPad.
-The window is the Rust program in ui/ (egui), built by nix on start; this script streams it JSON lines.
+The menu can also start and stop mirror-ipad, so no second terminal is needed.
+The window is the Rust program in ui/ (egui), built by nix on start unless packaged; this script streams it JSON lines.
 Add --usb to forward WDA over the iPad cable instead of using WDA_URL.
 WDA_DIRECT=1 uses the custom portrait drag route; WDA_PROFILE=1 prints timing data."""
 import ctypes, hashlib, http.client, json, os, queue, re, select, socket, struct, subprocess, sys, threading, time
@@ -13,6 +14,9 @@ from collections import Counter
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+import logging.handlers
+import random
+import traceback
 
 import numpy as np
 from scipy import ndimage
@@ -40,8 +44,8 @@ def hypr(what):
         return json.loads(b''.join(iter(lambda: s.recv(1 << 16), b'')))
 
 
-def sway_clients():
-    """Visible sway views in Hyprland's client shape (title, class, at, size), via sway's i3-ipc GET_TREE."""
+def sway_clients(qvh_handles=False):
+    """Visible client rectangles, or verified qvh handles across all Sway workspaces."""
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(1)
         s.connect(os.environ['SWAYSOCK'])
@@ -53,7 +57,17 @@ def sway_clients():
                 raise ConnectionError('truncated Sway response')
             buf += chunk
     def walk(n):
-        if n.get('pid') and n.get('visible'):
+        if qvh_handles:
+            handle = n.get('foreign_toplevel_identifier')
+            if handle and n.get('pid') and (n.get('name') == 'qvh' or n.get('app_id') == 'qvh'):
+                try:
+                    exe = os.readlink(f"/proc/{n['pid']}/exe")
+                except OSError:
+                    pass  # window closed during lookup
+                else:
+                    if os.path.basename(exe) in ('qvh', '.qvh-wrapped'):
+                        yield handle
+        elif n.get('pid') and n.get('visible'):
             r = n['rect']
             inner = n.get('window_rect')
             if inner and inner['width'] > 0 and inner['height'] > 0:
@@ -65,6 +79,35 @@ def sway_clients():
     return list(walk(json.loads(buf[14:])))
 
 
+class SwayMirror:
+    def __init__(self, handle):
+        self.handle = handle
+
+    def connected(self):
+        return sway_clients(qvh_handles=True) == [self.handle]
+
+    def sample(self):
+        try:
+            data = subprocess.check_output(['grim', '-T', self.handle, '-t', 'ppm', '-'], timeout=1,
+                                           stderr=subprocess.DEVNULL)
+            return time.monotonic(), parse_ppm(data)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+
+def video_source(background):
+    if 'SWAYSOCK' in os.environ and 'HYPRLAND_INSTANCE_SIGNATURE' not in os.environ:
+        handles = sway_clients(qvh_handles=True)
+        if len(handles) == 1:
+            return nullcontext(SwayMirror(handles[0]))
+        if handles:
+            raise OSError('Keep just one iPad mirror open.')
+    if background:
+        from qvh_frames import mirror_stream
+        return mirror_stream()
+    return nullcontext()
+
+
 def visible_clients():
     if 'SWAYSOCK' in os.environ and 'HYPRLAND_INSTANCE_SIGNATURE' not in os.environ:
         return [c for c in sway_clients() if c['title'] != TITLE]
@@ -73,14 +116,18 @@ def visible_clients():
 
 
 def mirror(c):
-    """An iPad/iPhone mirrored with UxPlay, or over USB with qvh (a GStreamer window titled "qvh")."""
+    """Recognize the dedicated WDA player, UxPlay or qvh."""
+    if c['class'] == 'mpv':
+        return c['title'] == 'iPad — WDA MJPEG'
     return 'uxplay' in (c['title'] + c['class']).lower() or c['title'] == 'qvh'
 
 
-def game_windows():
+def game_windows(mirrors_only=False):
     """[x, y, w, h] of visible windows titled "... Block Blast ..." (not the terminal running blockblast.py),
     or a mirrored iPad/iPhone."""
     wins = visible_clients()
+    if mirrors_only:
+        return [c['at'] + c['size'] for c in wins if mirror(c)]
     known = lambda c: 'block blast' in c['title'].lower() or mirror(c)
     # then every other visible window: clones and mirror apps use titles we can't predict (Jungle Blocks, iDescriptor...)
     return [c['at'] + c['size'] for c in sorted(wins, key=lambda c: not known(c))]
@@ -170,6 +217,18 @@ def odd_cells(a, box):
     return (~empties & ~is_block(cols, empty)).sum() if empties.any() else None
 
 
+def still_there(a, box):
+    """True if last frame's board is still in place. Jungle's sunbeams light up its empty cells; banners and glows hide them."""
+    odd = odd_cells(a, box)
+    if odd is None or odd <= 12:
+        return odd is not None
+    empty = np.array(box[3])
+    cols = cell_colours(a, box)
+    add = cols - empty  # a sunbeam adds about the same to red, green and blue
+    bare = (csum(np.abs(add)) < 30) | (add.min(1) >= 0) & (csum(add) < 135) & (chroma(add) < 20)
+    return (~bare & ~is_block(cols, empty)).sum() <= 8 and not off_grid(a, box)
+
+
 def snap_to_grid(a, box):
     """Shrink/shift the box onto the board's own grid lines when the flat colour runs past them (Jungle's dark margin)."""
     x0, y0, s = box[:3]
@@ -199,12 +258,12 @@ def snap_to_grid(a, box):
     return box
 
 
-def find_board(a, last=None):
+def find_board(a, last=None, tolerance=24):
     """(x, y, size, empty colour) of the 8x8 board, else None. `last` is the previous frame's board, checked first.
 
     The board is a square in one flat colour (its empty cells) that holds only that colour and vivid blocks.
     Every row and column keeps an empty cell, since full lines clear, so the colour spans the whole square."""
-    if last is not None and (odd := odd_cells(a, last)) is not None and odd <= 12:
+    if last is not None and still_there(a, last):
         return last  # still where it was: skips the full search
     h = a[::2, ::2].astype(int)  # half resolution is plenty to find it
     q = h // 8
@@ -214,7 +273,7 @@ def find_board(a, last=None):
     hp = np.ascontiguousarray(h.transpose(2, 0, 1), np.float32)  # colour planes: exact for these ints and .5 medians, and fast
     best = None
     for c in cands:
-        mask = np.abs(hp[0] - c[0]) + np.abs(hp[1] - c[1]) + np.abs(hp[2] - c[2]) < 24  # boards can carry a faint gradient; some page backgrounds come close
+        mask = np.abs(hp[0] - c[0]) + np.abs(hp[1] - c[1]) + np.abs(hp[2] - c[2]) < tolerance
         ys, need = slice(None), 4
         for _ in range(3):  # alternate axes so same-coloured things outside the board drop out
             x0, x1 = longest(runs(mask[ys].sum(0) > need, 2))
@@ -257,6 +316,13 @@ def settled_board(a, box):
     return read_board(a, box) & ~off_grid(a, box)
 
 
+def rescan(a, box):
+    """Ignore cached geometry, but don't switch grids or trust a partially covered board."""
+    fresh = find_board(a)
+    if fresh and max(abs(x - y) for x, y in zip(fresh[:3], box[:3])) < box[2] / 8 and not off_grid(a, fresh):
+        return fresh
+
+
 def seams(t, on, nr, nc):
     """True if every inner line of an nr x nc grid over this piece runs along a seam between blocks."""
     h, w = on.shape
@@ -285,7 +351,11 @@ def grid(t, on, cell):
         if all(f > .6 or f < .3 for f in fill) and max(fill) > .6:
             filled = np.reshape(fill, (nr, nc)) > .6
             silhouette = filled[np.arange(h)[:, None] * nr // h, np.arange(w) * nc // w]
-            if (on & silhouette).sum() >= .8 * (on | silhouette).sum():  # foliage can cover the centres, not whole tiles
+            # skip the dark seams between tiles: on a small thin bar they alone could fail the check
+            y, x = np.arange(h) / ch, np.arange(w) / cw
+            ky, kx = y.round(), x.round()
+            solid = np.outer((abs(y - ky) >= .1) | (ky % nr == 0), (abs(x - kx) >= .1) | (kx % nc == 0))
+            if (on & silhouette & solid).sum() >= .8 * ((on | silhouette) & solid).sum():  # foliage can cover the centres, not whole tiles
                 return tuple((i // nc, i % nc) for i, f in enumerate(fill) if f > .6)
     return None
 
@@ -301,20 +371,24 @@ def read_tray(a, box, centres=None, *, stride=1):
     s = box[2] // stride
     crop, cx0, cy0 = tray_crop(a, box)
     crop = crop[::stride, ::stride]
-    t = crop.astype(np.float32)  # float32: ~2x faster than int64
-    if t.shape[0] < 8:
+    if crop.shape[0] < 8:
         return []
+    # Contiguous channel planes keep the row reductions and colour comparisons vectorized.
+    t = np.ascontiguousarray(crop.transpose(2, 0, 1), np.float32).transpose(1, 2, 0)
     # page background, per row: its most common colour (pieces can fill over half a row, banners sit under the board)
-    q = (crop // 16).astype(np.int32)
-    code = (q[..., 0] * 16 + q[..., 1]) * 16 + q[..., 2]
+    red, green, blue = crop.transpose(2, 0, 1)
+    code = (red.astype(np.uint16) & 240) << 4 | (green & 240) | (blue >> 4)
     top = np.array([np.bincount(row, minlength=4096).argmax() for row in code])
     sel = code == top[:, None]
-    sums = np.einsum('ijk,ij->ik', t, sel)  # sum selected RGB pixels without a masked image copy
+    sums = np.einsum('ijk,ij->ik', t, sel.astype(np.float32))
     bg = (sums / sel.sum(1)[:, None]).astype(np.float32)[:, None, :]
     # far from the background, and not duller than it: slot panels and drag shadows aren't pieces
     score = csum(np.abs(t - bg)) + np.maximum(chroma(t) - chroma(bg), 0)
-    k = csum(t)[..., None] / np.maximum(csum(bg), 1)[..., None]
-    score[(k[..., 0] < 1 - 60 / np.maximum(csum(bg), 1)) & (csum(np.abs(t - k * bg)) < 45)] = 0  # drop shadows: the page colour, only darker
+    light = np.maximum(csum(bg), 1)
+    k = csum(t) / light
+    dark = k < 1 - 60 / light
+    if dark.any():  # a dark background can't cast a shadow 60 levels darker
+        score[dark & (csum(np.abs(t - k[..., None] * bg)) < 45)] = 0
     # pale blocks can sit close to the page colour (light pink on pink): keep them when they touch a clear block
     weak, n = ndimage.label(score > 60)
     strong = np.zeros(n + 1, dtype=bool)
@@ -473,9 +547,11 @@ def _best(b, left, streak, since):
 
 def load_c_solver():
     """solver.c (the same search as best(), threaded), compiled once per version into ~/.cache; None without a compiler."""
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'solver.c')
+    here = os.path.dirname(os.path.abspath(__file__))
+    src, so = os.path.join(here, 'solver.c'), os.path.join(here, 'solver.so')  # solver.so: prebuilt by the Nix package
     try:
-        so = os.path.expanduser(f'~/.cache/blockblast/solver-{hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]}.so')
+        if not os.path.exists(so):
+            so = os.path.expanduser(f'~/.cache/blockblast/solver-{hashlib.sha1(open(src, "rb").read()).hexdigest()[:12]}.so')
         if not os.path.exists(so):
             os.makedirs(os.path.dirname(so), exist_ok=True)
             tmp = f'{so}.{os.getpid()}'  # per process: two copies starting at once must not write the same file
@@ -488,9 +564,6 @@ def load_c_solver():
     P, I = ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int)
     lib.solve.argtypes = [ctypes.c_int, P, I, ctypes.c_uint64] + [ctypes.c_int] * 5 + [I, ctypes.c_int, ctypes.POINTER(ctypes.c_longlong), I]
     return lib
-
-
-C_SOLVER = load_c_solver()
 
 
 def solve(board, pieces, combo=NO_STREAK):
@@ -511,8 +584,14 @@ def solve(board, pieces, combo=NO_STREAK):
     return k, score.value, tuple(steps)
 
 
+C_SOLVER = load_c_solver()
+if C_SOLVER is not None:
+    solve(0, [(i, ((0, 0), (1, 1), (2, 2)), None) for i in range(3)])  # warm the threaded search
+
+
 class Tracker:
     """Keeps one plan on screen until the board says otherwise, so picking a piece up never hides its spot."""
+    solve_ms = None
 
     def __init__(self):
         self.plan = self.seen = self.solved = None
@@ -535,7 +614,9 @@ class Tracker:
         self.planned_at = now
         self.combo = combo or self.combo
         self.board, self.pieces, self.solved, self.k = board, list(pieces), self.seen, 0
+        start = time.perf_counter()
         self.placed, _, self.plan = solve(board, pieces, self.combo)
+        self.solve_ms = round(1000 * (time.perf_counter() - start), 2)
         return True
 
     def update(self, state, now, held=0):
@@ -557,9 +638,9 @@ class Tracker:
             self.held_at = now
         if board != before and now - self.held_at < .25:
             return False
-        if board in boards:  # on plan: a piece in hand, or placed where the plan said
-            # A clear can return to the starting board. Don't skip moves on an unchanged frame.
-            k = boards.index(board, self.k) if board in boards[self.k:] else boards.index(board)
+        if board in boards[self.k:]:
+            # A clear can repeat a board. Never rewind to spent pieces; let regressions settle below.
+            k = boards.index(board, self.k)
             if k == len(self.plan) and tray and (k > 0 or state != self.solved):
                 return self.solve(board, tray, now, self.combo_at(k))  # every planned piece is down and a new set arrived
             # Correct slide-in reads only while the tray arrives. Pickup can distort a settled shape.
@@ -591,6 +672,50 @@ class Tracker:
 # ---------- autoplay: drags on the iPad through WebDriverAgent ----------
 
 CONF = os.path.expanduser('~/.config/blockblast/autoplay.json')
+log = logging.getLogger('blockblast')
+log.addHandler(logging.NullHandler())
+log.propagate = False
+
+
+@contextmanager
+def diagnostics(folder=os.path.expanduser('~/.local/state/blockblast'), *, app=None, timeout=15):
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(os.path.join(folder, 'incidents.log'),
+                                                       maxBytes=1024 * 1024, backupCount=2, encoding='utf-8')
+    except OSError as e:
+        print(f'Cannot save diagnostics: {e}', file=sys.stderr)
+        yield
+        return
+    handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    log.addHandler(handler)
+    stop = threading.Event()
+    owner = threading.get_ident()
+
+    def watch(app):
+        reported = None
+        while not stop.wait(min(1, timeout / 4)):
+            beat = app.heartbeat
+            if beat != reported and time.monotonic() - beat >= timeout:
+                reported = beat
+                stack = traceback.format_stack(sys._current_frames()[owner])
+                log.warning('Loop stalled for %.1fs: board=%s\n%s', timeout, app.track.last_board, ''.join(stack))
+
+    try:
+        if app:
+            app.heartbeat = time.monotonic()
+            watcher = threading.Thread(target=watch, args=(app,), daemon=True)
+            watcher.start()
+        yield
+    except Exception:
+        log.exception('Helper stopped')
+        raise
+    finally:
+        stop.set()
+        if app:
+            watcher.join()
+        log.removeHandler(handler)
+        handler.close()
 
 
 def to_points(px, py, aw, ah, pw, ph):
@@ -670,6 +795,8 @@ def round_button(a):
 class Autoplay:
     """Plays the tracker's plan with touch drags, and learns the finger offset from where each piece really lands."""
     off = [0.0, 2.0]  # guess: the game draws a held piece above the finger. The first landing corrects it.
+    calibrated = False
+    correction = None
 
     def __init__(self, url):
         endpoint = urlsplit(url)
@@ -681,6 +808,7 @@ class Autoplay:
         self.sent, self.misses, self.paused = None, 0, False
         if os.path.exists(CONF):
             self.off = json.load(open(CONF))
+            self.calibrated = True
         r = self.wda('/session', {'capabilities': {}})
         self.sid = r.get('sessionId') or r['value']['sessionId']
         size = self.wda(f'/session/{self.sid}/window/size')['value']
@@ -708,6 +836,7 @@ class Autoplay:
                     raise OSError(value.get('message') or value['error'])
                 if profile:
                     elapsed = round((time.monotonic() - started) * 1000, 3)
+                    self.request_timing = ('direct' if direct else 'w3c', elapsed)
                     if isinstance(value, dict) and 'handler' in value:
                         value = dict(value, outside=round(elapsed - value['handler'], 3))
                     else:
@@ -719,8 +848,15 @@ class Autoplay:
             raise
 
     worker = ThreadPoolExecutor(max_workers=1)
-    pending = refill_board = refill_frame = None
+    pending = sent = refill_board = refill_frame = None
+    rescan_at = 0.
+    expected = clear_since = recovery = None
+    clearing = False
+    idle_since = None
     drag_time = 1.25
+    input_ms = request_timing = None
+    settle_plan = None
+    think_until = 0
 
     def ready(self):
         if self.pending is None:
@@ -731,58 +867,75 @@ class Autoplay:
         try:
             job.result()
             self.drag_time = time.monotonic() - self.started
+            self.input_ms = round(1000 * self.drag_time, 1)
         except Exception:
             self.paused = True  # a timeout doesn't tell us whether the touch landed
             raise
         return True
 
     def drag(self, a, start, end):
-        (x0, y0), (x1, y1) = (to_points(*p, a.shape[1], a.shape[0], *self.pts) for p in (start, end))
-        pickup, travel = (80, 250) if self.misses else (60, 160)
-        move = lambda x, y, ms: {'type': 'pointerMove', 'duration': ms, 'x': round(x), 'y': round(y)}
+        self.request_timing = None
+
+        def jitter(xy, radius):
+            return tuple(max(0, min(limit - 1, round(v) + random.randint(-radius, radius)))
+                         for v, limit in zip(xy, self.pts))
+
+        start, end = (to_points(*p, a.shape[1], a.shape[0], *self.pts) for p in (start, end))
+        (x0, y0), (x1, y1) = jitter(start, 3), jitter(end, 2)
+        pickup = random.randint(75, 95) if self.misses else random.randint(45, 70)
+        travel = random.randint(230, 280) if self.misses else random.randint(145, 185)
+        hold = random.randint(45, 70)
+        move = lambda x, y, ms: {'type': 'pointerMove', 'duration': ms, 'x': x, 'y': y}
         self.started = time.monotonic()
         self.capture_at = self.started + self.drag_time - .15
         if os.getenv('WDA_DIRECT') == '1':
             self.pending = self.worker.submit(self.wda, f'/session/{self.sid}/wda/directDrag', {
-                'x0': round(x0), 'y0': round(y0), 'x1': round(x1), 'y1': round(y1),
-                'width': self.pts[0], 'height': self.pts[1], 'pickup': pickup, 'travel': travel, 'hold': 60})
+                'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                'width': self.pts[0], 'height': self.pts[1], 'pickup': pickup, 'travel': travel, 'hold': hold})
             return
         self.pending = self.worker.submit(self.wda, f'/session/{self.sid}/actions', {'actions': [{
             'type': 'pointer', 'id': 'finger', 'parameters': {'pointerType': 'touch'}, 'actions': [
                 move(x0, y0, 0), {'type': 'pointerDown', 'button': 0}, {'type': 'pause', 'duration': pickup},
-                move(x1, y1, travel), {'type': 'pause', 'duration': 60}, {'type': 'pointerUp', 'button': 0}]}]})
+                move(x1, y1, travel), {'type': 'pause', 'duration': hold}, {'type': 'pointerUp', 'button': 0}]}]})
 
     def tap(self, y):
         try:
             self.wda(f'/session/{self.sid}/actions', {'actions': [{
                 'type': 'pointer', 'id': 'finger', 'parameters': {'pointerType': 'touch'}, 'actions': [
-                    {'type': 'pointerMove', 'duration': 0, 'x': 417, 'y': y},
-                    {'type': 'pointerDown', 'button': 0}, {'type': 'pause', 'duration': 60},
+                    {'type': 'pointerMove', 'duration': 0, 'x': 417 + random.randint(-14, 14), 'y': y + random.randint(-5, 5)},
+                    {'type': 'pointerDown', 'button': 0}, {'type': 'pause', 'duration': random.randint(45, 70)},
                     {'type': 'pointerUp', 'button': 0}]}]})
         except Exception:
             self.paused = True
             raise
 
     def learn(self, dr, dc):
+        # A single bad snap shouldn't move every future drop on a calibrated device.
+        if self.calibrated and self.correction != (dr, dc):
+            self.correction = dr, dc
+            return
         # Snapping hides fractional error; full-row corrections oscillate between 2 and 3 on Jungle Blocks.
         self.off = [self.off[0] - dc, self.off[1] - dr / 2]
+        self.calibrated, self.correction = True, None
+        log.warning('Drag calibration: error=%s offset=%s', (dr, dc), self.off)
         os.makedirs(os.path.dirname(CONF), exist_ok=True)
         json.dump(self.off, open(CONF, 'w'))
 
-    def act(self, t, a, box, tray, centres, now):
+    def act(self, t, a, box, tray, centres, now, frame_ms=None):
         """One frame: check the last drag, then drag the plan's next piece. Returns a status line, or None."""
         steady = now - t.board_since
         chain = False
         if self.sent:
             before, cells, r0, c0, at = self.sent
+            refill = (self.refill_board == t.last_board == t.board and t.planned_at > at
+                      and t.k == 0 and len(tray) == len(t.pieces) == 3 and t.seen == t.solved)
             if 0 < t.k < len(t.plan) == len(t.pieces):
-                piece, r, c, _, prev, lines = t.plan[t.k - 1]
-                chain = (not lines and (before, cells, r0, c0) == (prev, piece[1], r, c)
+                piece, r, c, _, prev, _ = t.plan[t.k - 1]
+                chain = ((before, cells, r0, c0) == (prev, piece[1], r, c)
                          and t.last_board == t.plan[t.k][4]
                          and Counter(p[1] for p in tray) == Counter(s[0][1] for s in t.plan[t.k:]))
-            elif (self.refill_board == t.last_board == t.board and t.planned_at > at
-                  and t.k == 0 and len(tray) == len(t.pieces) == 3 and t.seen == t.solved):
-                frame = (t.planned_at, tuple(centres[i] for i, _, _ in tray))
+            if refill or (chain and self.clearing):
+                frame = (t.planned_at, tuple((shape, centres[i]) for i, shape, _ in tray))
                 chain = self.refill_frame == frame
                 self.refill_frame = frame
             else:
@@ -791,27 +944,55 @@ class Autoplay:
                 return None  # let the board settle before counting either a landing or a miss
             if t.last_board != before:
                 got = landed(before, t.last_board, cells)
+                outcome = 'target' if got == (r0, c0) else 'off-target' if got else 'unknown'
+                if got != (r0, c0):
+                    log.warning('Unexpected board: target=%s landed=%s cells=%s before=%016x after=%016x offset=%s '
+                                'expected=%s box=%s input_ms=%s', (r0, c0), got, cells, before, t.last_board, self.off,
+                                hex(self.expected) if self.expected is not None else None, box[:3], self.input_ms)
                 if got and got != (r0, c0):
                     self.learn(got[0] - r0, got[1] - c0)
+                else:
+                    self.correction = None
+                    if got:
+                        self.calibrated = True
                 self.sent, self.misses = None, 0
+                self.idle_since = None
             elif now - at > 2.5:  # nothing changed: it fell back to the tray (dropped off the board, or no pickup)
+                outcome = 'miss'
                 self.sent, self.misses = None, self.misses + 1
+                self.correction = None
+                log.warning('Miss %d: target=%s cells=%s board=%016x offset=%s paused=%s box=%s input_ms=%s',
+                            self.misses, (r0, c0), cells, before, self.off, self.misses >= 2 or self.paused,
+                            box[:3], self.input_ms)
                 if self.misses >= 2:
                     self.paused = True
             else:
                 return None
+            if self.request_timing:
+                route, elapsed = self.request_timing
+                log.warning('Move: route=%s result=%s roundtrip_ms=%s resolve_ms=%.1f frame_ms=%s',
+                            route, outcome, elapsed, (now - at) * 1000, frame_ms)
+                self.request_timing = None
         if self.paused:
             return f'Autoplay paused (Space resumes). Finger offset {self.off[0]:+.1f}, {self.off[1]:+.1f} cells' + \
                    (' — 2 drags missed' if self.misses >= 2 else '')
-        if not t.plan or t.k >= len(t.plan) or (not chain and min(steady, now - t.planned_at) < .3):
+        if not t.plan or t.k >= len(t.plan):
+            return None
+        if self.settle_plan != (t.planned_at, t.k):
+            self.settle_plan = t.planned_at, t.k
+            self.think_until = now + random.uniform(.15, .4) if not chain and random.random() < .02 else 0
+            self.settle = random.uniform(.3, .38)
+        if not chain and min(steady, now - max(t.planned_at, self.think_until)) < self.settle:
             return None  # wait out slide-ins, clears and fresh re-plans
-        (_, cells, _), r0, c0, _, before, _ = t.plan[t.k]
+        (_, cells, _), r0, c0, _, before, lines = t.plan[t.k]
         here = [centres[i] for i, c, _ in tray if c == cells]
         if t.last_board != before or not here:
             return None  # the tracker is about to re-plan
         self.drag(a, here[0], target(box, r0, c0, cells, self.off))
         self.sent = before, cells, r0, c0, now
-        self.refill_board = t.boards()[-1] if t.k + 1 == len(t.pieces) else None
+        self.expected = t.boards()[t.k + 1]
+        self.clearing, self.clear_since, self.recovery = bool(lines), None, None
+        self.refill_board = self.expected if t.k + 1 == len(t.pieces) else None
         self.refill_frame = None
 
 
@@ -821,8 +1002,13 @@ MUTED = '#9aa1c4'  # the rest of the palette lives in ui/src/main.rs
 
 
 class App:
+    stream = None
+    frame_at = float('-inf')
     auto = None
+    crop_win = None
     tray_cache = None
+    last_error = None
+    stale = None
 
     def tray(self, a, box, board=None):
         crop, _, _ = tray_crop(a, box)
@@ -836,7 +1022,8 @@ class App:
         key = box[:3], expected
         if self.tray_cache is not None:
             geometry, pixels, result = self.tray_cache
-            if geometry == key and np.array_equal(crop, pixels):
+            # A full read stays valid when the new plan enables reduced sampling; don't shift pickup centres.
+            if geometry in (key, (box[:3], ())) and np.array_equal(crop, pixels):
                 return result  # centres are absolute window coordinates
         centres = {}
         if expected:
@@ -851,22 +1038,32 @@ class App:
     continuous = False
     candidate = tapped = None
 
+    def input_source(self, win):
+        if self.stream is not None:
+            return self.stream.connected() and time.monotonic() - self.frame_at < .2
+        return any(mirror(c) and c['at'] + c['size'] == win for c in visible_clients())
+
     def round_menu(self, a, win, previous):
-        if self.auto.pts != (834, 1194):
+        if not self.auto or self.auto.pts != (834, 1194):
             return False
         button = round_button(a)
-        if not button or not any(mirror(c) and c['at'] + c['size'] == win for c in visible_clients()):
+        if not button or not self.input_source(win):
             return False
         self.candidate = win, button
-        if previous == self.candidate and self.tapped != button:
+        if previous != self.candidate:
+            self.tap_at = time.monotonic() + random.uniform(.12, .28)
+        elif self.tapped != button and time.monotonic() >= self.tap_at:
             name, y = button
             self.tapped = button  # never retry a lingering prompt or an ambiguous POST
             self.track, self.box, self.tray_cache = Tracker(), None, None
             self.auto.sent = self.auto.refill_frame = self.auto.refill_board = None
+            self.auto.clear_since = self.auto.recovery = None
+            self.auto.correction = None
             self.auto.misses = 0
             self.send(plan=[], k=0, board=0)
             self.status(f'Continuous play: {name}…')
             self.auto.tap(y)
+            self.auto.idle_since = None
         return True
 
     def __init__(self, autoplay, url, ui, commands):
@@ -898,7 +1095,11 @@ class App:
             self.send(paused=self.auto.paused)
 
     def toggle_pause(self):
+        if not self.auto:
+            return
         self.auto.paused = not self.auto.paused
+        self.auto.correction = None
+        self.auto.idle_since = None
         self.auto.misses = 0
         self.show_state()
         self.status('Autoplay paused (Space resumes).' if self.auto.paused else 'Autoplay resumed.')
@@ -907,76 +1108,247 @@ class App:
         self.send(status=(msg, colour))
 
     def run(self):
+        delay = 0
         while True:
-            while not self.commands.empty():
-                if (msg := self.commands.get()) is None:
-                    return  # window closed
-                self.command(msg)
-            self.tick()
-            time.sleep(.005)  # grabbing paces the loop; a longer idle only adds latency
+            try:
+                msg = self.commands.get(timeout=delay)
+            except queue.Empty:
+                self.tick()
+                delay = random.uniform(.004, .007) if self.auto else .005
+                if self.auto and self.auto.pending and not self.auto.pending.done():
+                    delay = max(delay, min(.025, self.auto.capture_at - time.monotonic()))
+                elif self.lost or (self.auto and self.auto.paused):
+                    delay = random.uniform(.08, .15)
+                elif self.auto:
+                    delay = max(delay, self.auto.think_until - time.monotonic())
+                continue
+            if msg is None:
+                return  # window closed
+            self.command(msg)
+            delay = 0
 
     def tick(self):
+        self.heartbeat = time.monotonic()
+        self.capture_ms = self.detect_ms = None
         try:
-            self.update()
+            reason = self.update()
+            self.last_error = None
         except Exception as e:  # keep watching; a bad frame shouldn't kill the window
+            reason = 'frame-error'
+            if self.last_error != (type(e), str(e)):
+                log.exception('Frame failed: board=%s drag=%s', self.track.last_board, self.auto and self.auto.sent)
+                self.last_error = type(e), str(e)
             self.status(f'Error: {e}', '#ff6b6b')
         self.show_state()
+        if self.auto:
+            a = self.auto
+            if a.paused or (self.track.plan == [] and not self.continuous):
+                a.idle_since = None
+            elif a.idle_since is None:
+                a.idle_since = self.heartbeat
+            elif self.heartbeat - a.idle_since >= 15:
+                t = self.track
+                expected = a.expected if a.sent else t.boards()[t.k] if t.plan else None
+                log.warning('Autoplay idle for 15s: reason=%s lost=%s seen=%s step=%s drag=%s pending=%s menu=%s '
+                            'box=%s expected=%s capture_ms=%s detect_ms=%s solve_ms=%s input_ms=%s',
+                            reason, self.lost, t.seen, t.k, a.sent, a.pending is not None, self.candidate,
+                            self.box, expected, self.capture_ms, self.detect_ms, t.solve_ms, a.input_ms)
+                a.idle_since = float('inf')  # one report until a landing, menu tap or pause
+
+    def capture(self, win, last):
+        """Use a crop only for a validated 1:1 window. Never search a padded frame for a board."""
+        x, y, w, h = win
+        if last and win == self.crop_win:
+            bx, by, s = last[:3]
+            left, right = max(0, bx - s // 8), min(w, bx + s + s // 8)
+            top, bottom = max(0, by - s // 8), min(h, by + s * 7 // 4)
+            if self.continuous:  # keep the title and all menu labels in the centre strip
+                top, bottom = 0, h
+                left, right = min(left, w // 3), max(right, w - w // 3)
+            try:
+                region = grab(x + left, y + top, right - left, bottom - top)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                region = None
+            if region is not None and region.shape[:2] == (bottom - top, right - left):
+                # Preserve full-window letterboxing and absolute pickup/drop coordinates.
+                a = np.zeros((h, w, 3), np.uint8)
+                a[top:bottom, left:right] = region
+                if still_there(a, last):
+                    return a, last
+        a = grab(*win)
+        self.crop_win = win if sys.platform == 'linux' and a.shape[:2] == (h, w) else None
+        return a, None
 
     def update(self):
         # Start sampling near the previous response time, or immediately on an early reply.
         overlapping = self.auto and not self.auto.ready()
         if overlapping and time.monotonic() < self.auto.capture_at:
-            return
+            return 'input'
+        auto = self.auto
+        start = time.perf_counter()
+        if self.stream is not None:
+            sample = self.stream.sample()
+            if sample is None or time.monotonic() - sample[0] >= .2:
+                self.candidate = self.box = self.tray_cache = None
+                self.lost, self.lost_at = True, time.monotonic()
+                if auto and not auto.paused:
+                    self.toggle_pause()
+                self.status('USB video stopped. Check the mirror before resuming.', '#ff9f43')
+                return 'stale-stream'
+            if self.frame_at == sample[0]:
+                return 'waiting-frame'
+            self.frame_at, frame = sample
+        stale, self.stale = self.stale, None
+        if auto and auto.sent and auto.clear_since is not None and time.monotonic() - auto.clear_since >= 3:
+            log.warning('Clear timeout: expected=%016x box=%s; reacquiring board', auto.expected, self.box)
+            self.status('Clear not confirmed. Checking the board and tray again…', '#ff9f43')
+            self.box = self.tray_cache = auto.clear_since = auto.refill_frame = None
+            auto.recovery = ()
+        recovery = auto.recovery if auto and auto.sent else None
+        if auto and recovery is not None:
+            auto.recovery = ()  # a missing or rejected frame breaks confirmation
         previous, self.candidate = self.candidate, None
         box = None
-        for win in game_windows():  # a cached fallback (e.g. an OBS preview) must not outrank the game
+        windows = ([[0, 0, frame.shape[1], frame.shape[0]]] if self.stream is not None
+                   else game_windows(mirrors_only=auto is not None))
+        for win in windows:
+            last = self.box if win == self.win else None
+            crop = auto and not self.lost and not stale and auto.clear_since is None and recovery is None
             try:
-                a = grab(*win)
+                if self.stream is not None:
+                    a, cached = frame, None
+                else:
+                    a, cached = self.capture(win, last if crop else None)
+                captured = time.perf_counter()
+                self.capture_ms = round(1000 * (captured - start), 1)
             except (OSError, subprocess.SubprocessError, ValueError):
                 continue  # a window can close between discovery and capture
             if (self.continuous and self.auto and not self.auto.paused and not overlapping
                     and self.round_menu(a, win, previous)):
-                return
-            box = find_board(a, self.box if win == self.win else None)
+                return 'menu'
+            box = cached or find_board(a, last)
+            if not box and self.stream is not None and last is None:
+                # YUV conversion can bring dark tiles within the normal tolerance of black bars.
+                box = find_board(a, tolerance=16)
+            # Even after losing the cached size, a tiny corner of a glowing board isn't a new iPad game.
+            if auto and box and box[2] < min(a.shape[:2]) / 4:
+                if not self.lost:
+                    log.warning('Rejected small board: box=%s frame=%s', box, a.shape[:2])
+                box = None
             if box or (win == self.win and self.box):
                 break  # board briefly hidden in its own window (line-clear glow): don't full-search every other one
+            start = time.perf_counter()
         if not box:
             if not self.lost:
                 self.lost_at = time.monotonic()
             elif time.monotonic() - self.lost_at > 3:
                 self.box = None  # gone for good (zoomed, new game screen): search afresh, smaller boards allowed
             self.lost = True
-            return self.status('Open Block Blast (in a browser or an iPad mirror) and keep the whole game on screen.')
+            self.status('Open Block Blast (in a browser or an iPad mirror) and keep the whole game on screen.')
+            return 'no-board'
         off = off_grid(a, box)  # a piece in hand, or Jungle's tiger: not on the grid
         board = read_board(a, box)
         if box is self.box and off & board:
             # A cached box can include Jungle's margins even when all cell centres still agree.
             fitted = snap_to_grid(a, box)
-            if fitted != box and read_board(a, fitted) == board and not off_grid(a, fitted):
-                box, off = fitted, 0
+            if fitted != box and not off_grid(a, fitted):
+                corrected = read_board(a, fitted)
+                # A wide grid can include scenery. Only drop stray cells if the refill matches the sent move.
+                if corrected == board or (self.auto and self.auto.sent and corrected == self.auto.refill_board
+                                          and (corrected ^ board) & ~off == 0):
+                    if cached:  # the corrected tray may extend past the captured pixels
+                        self.crop_win = None
+                        return 'refit'
+                    box, board, off = fitted, corrected, 0
+        self.detect_ms = round(1000 * (time.perf_counter() - captured), 1)
+        if recovery is not None and (off or any(board & line == line for line in LINES)):
+            return 'recovering'
         self.box, self.win = box, win
         board &= ~off
+        if overlapping and board != auto.expected:
+            return 'input'  # don't scan the tray on a pre-response frame we can't use
+        if recovery is None and auto and auto.clearing and auto.sent and board not in (auto.sent[0], auto.expected):
+            # A clear banner can outlast the ordinary settle delay. Real off-target drops still count.
+            if landed(auto.sent[0], board, auto.sent[1]) is None:
+                now = time.monotonic()
+                if auto.clear_since is None:
+                    auto.clear_since = now
+                    auto.rescan_at = now + .75
+                    log.warning('Clear pending: expected=%016x observed=%016x off=%016x box=%s', auto.expected, board, off, box)
+                if now < auto.rescan_at:
+                    auto.refill_frame = None
+                    self.track.board_since = now
+                    return 'clear'
+                fresh = rescan(a, box)
+                if fresh:
+                    board = read_board(a, fresh)
+                if not fresh or any(board & line == line for line in LINES):
+                    self.detect_ms = round(1000 * (time.perf_counter() - captured), 1)
+                    auto.rescan_at = now + .75
+                    return 'clear'
+                self.box = box = fresh
+                off = 0
+                self.tray_cache = None
+                auto.clear_since = None
+                auto.clearing = board == auto.expected  # other outcomes use normal off-plan settling
         tray, centres = self.tray(a, box, board)
-        if overlapping and (not self.auto.ready() or board != self.track.boards()[self.track.k + 1]):
-            return  # only trust a pre-response frame if it shows the expected landing
+        self.detect_ms = round(1000 * (time.perf_counter() - captured), 1)
+        if overlapping and not auto.ready():
+            return 'input'
         if len(tray) > 3:
-            return  # don't send a drag on a rejected frame
+            return 'invalid-tray'
         now = time.monotonic()
+        if auto and recovery is not None:
+            key = win, box[:3], board, tuple((shape, centres[i]) for i, shape, _ in tray)
+            if not tray or key != recovery:
+                auto.recovery = key
+                self.box = self.tray_cache = None
+                return 'recovering'
+            auto.recovery = None
+            auto.clearing = board == auto.expected
+            self.track.board_since = now
+            log.warning('Clear recovered: expected=%016x observed=%016x box=%s', auto.expected, board, box)
+            self.status('Board and tray confirmed.')
         if off & LINES[7] and self.track.plan:
             # The tiger can hide occupied cells just as a move lands. Skip planning and input together.
             expected = self.track.boards()[self.track.k:self.track.k + 2]
             if board not in expected and any(board | (e & LINES[7]) == e for e in expected):
                 self.track.board_since = now
-                return
+                return 'overlay'
         if self.track.update((board, tray), now, off) or self.lost:
             self.lost = False
             self.draw() if self.track.plan is not None else self.status('Reading the pieces…')
         # only drag in the iPad mirror: the board could be in a browser tab
-        if self.auto and any(mirror(c) and c['at'] + c['size'] == win for c in visible_clients()):
-            if msg := self.auto.act(self.track, a, box, tray, centres, now):
-                self.status(msg, '#ff9f43')
-            if self.auto.sent:
-                self.tapped = None  # a gameplay drag re-arms the next round's menu
+        if not auto or not self.input_source(win):
+            return 'no-mirror'
+        t = self.track
+        frame_ms = round(1000 * (time.perf_counter() - start), 1)
+        if msg := auto.act(t, a, box, tray, centres, now, frame_ms):
+            self.status(msg, '#ff9f43')
+        if auto.sent:
+            self.tapped = None  # a gameplay drag re-arms the next round's menu
+            return 'landing'
+        if not tray or not t.plan or t.k >= len(t.plan):
+            return 'no-tray' if not tray else 'no-move'
+        if auto.paused or auto.misses or off or board != t.plan[t.k][4] or t.plan[t.k][0][1] in t.seen[1]:
+            return 'settling'
+        # A tray that's merely short could be a pickup. Require a different, stable deal.
+        left = Counter(p[1] for p in t.pieces) - Counter(s[0][1] for s in t.plan[:t.k])
+        if Counter(t.seen[1]) <= left:
+            return 'missing-piece'
+        key = win, box, t.planned_at, t.seen, tuple(centres.values())
+        self.stale = stale if stale and stale[0] == key else (key, now)
+        if now - self.stale[1] < 1.5:
+            return 'checking-tray'
+        self.stale = None
+        fresh = rescan(a, box)
+        if not fresh or read_board(a, fresh) != board or tuple(p[1] for p in read_tray(a, fresh)) != t.seen[1]:
+            return 'rescan-mismatch'
+        self.box, self.tray_cache = fresh, None
+        t.solve(board, tray, now, t.combo_at(t.k))
+        log.warning('Stale plan recovered: board=%016x box=%s tray=%s', board, fresh, t.seen[1])
+        self.draw()
+        return 'replanned'
 
     def draw(self):
         t = self.track
@@ -996,10 +1368,13 @@ class App:
 
 def start_ui():
     """Builds the Rust window (nix caches it), starts it, and returns it with a queue of its commands."""
-    ui = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ui')
-    out = subprocess.check_output(['nix', 'build', '--impure', '--no-link', '--print-out-paths', '-f', ui], text=True)
-    proc = subprocess.Popen([os.path.join(out.split()[-1], 'bin', 'blockblast-ui')], text=True, bufsize=1,
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    here = os.path.dirname(os.path.abspath(__file__))
+    exe = os.path.join(here, 'blockblast-ui')  # prebuilt by the Nix package
+    if not os.path.exists(exe):
+        out = subprocess.check_output(['nix', 'build', '--impure', '--no-link', '--print-out-paths', '-f',
+                                       os.path.join(here, 'ui')], text=True)
+        exe = os.path.join(out.split()[-1], 'bin', 'blockblast-ui')
+    proc = subprocess.Popen([exe], text=True, bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     commands = queue.Queue()
 
     def read():
@@ -1013,26 +1388,78 @@ def start_ui():
     return proc, commands
 
 
+def mirror_open():
+    if 'SWAYSOCK' in os.environ and 'HYPRLAND_INSTANCE_SIGNATURE' not in os.environ:
+        return bool(sway_clients(qvh_handles=True))
+    return any(c['title'] == 'qvh' for c in hypr('clients'))
+
+
+def menu(ui, commands, mirrors):
+    """The picked mode, or None if the window closed. A mirror started here goes in `mirrors` for the caller to stop."""
+    mode, shown = None, None
+
+    def status(text, colour=MUTED):
+        nonlocal shown
+        if shown != text:
+            shown = text
+            try:
+                ui.stdin.write(json.dumps({'status': [text, colour]}) + '\n')
+                ui.stdin.flush()
+            except BrokenPipeError:
+                pass  # window closed: its reader thread sends None
+
+    while True:
+        try:
+            msg = commands.get(timeout=.5)
+        except queue.Empty:
+            msg = {}
+        if msg is None:
+            return None
+        mode = msg.get('mode', mode)
+        if msg.get('mirror') and not mirrors and not mirror_open():  # a second mirror would reset the first one's USB
+            try:
+                mirrors.append(subprocess.Popen(['mirror-ipad'], stderr=subprocess.PIPE, text=True))
+            except OSError as e:
+                status(f'Could not start mirror-ipad: {e}', '#ff6b6b')
+        if mirrors and mirrors[0].poll() is not None:
+            error = mirrors.pop().stderr.read().strip() or 'The iPad mirror closed.'
+            if mode:
+                raise OSError(error)
+            status(error, '#ff9f43')
+        elif mirrors and not mirror_open():
+            status('Starting the iPad mirror. Keep the iPad unlocked…')
+            continue  # starting the mirror re-enumerates USB, so nothing else may use the cable yet
+        elif mirrors or msg.get('mirror') and mirror_open():
+            status('iPad mirror is open.')
+        if mode:
+            return mode
+
+
 if __name__ == '__main__':
-    ui = None
+    ui, mirrors = None, []
     try:
         ui, commands = start_ui()
         usb = '--usb' in sys.argv
         if '--autoplay' in sys.argv or '--manual' in sys.argv:
             autoplay = '--autoplay' in sys.argv
         else:
-            while (msg := commands.get()) is not None and 'mode' not in msg:
-                pass
-            if msg is None:
+            mode = menu(ui, commands, mirrors)
+            if mode is None:
                 sys.exit()  # closed at the menu
-            autoplay = msg['mode'] == 'auto'
+            autoplay = mode == 'auto'
             if autoplay:  # same as the usual `WDA_PROFILE=1 ./blockblast.py --autoplay --usb`
                 usb = True
                 os.environ.setdefault('WDA_PROFILE', '1')
-        ui.stdin.write(json.dumps({'mode': 'auto' if autoplay else 'manual'}) + '\n')
+        ui.stdin.write(json.dumps({'mode': 'auto' if autoplay else 'manual', 'status': ['Starting…', MUTED]}) + '\n')
         ui.stdin.flush()
-        with usb_url() if autoplay and usb else nullcontext() as url:
-            App(autoplay, url, ui, commands).run()
+        background = '--background' in sys.argv
+        with video_source(background) as stream, usb_url() if autoplay and (usb or background) else nullcontext() as url:
+            app = App(autoplay, url, ui, commands)
+            app.stream = stream
+            if stream and not isinstance(stream, SwayMirror) and app.auto and app.auto.pts != (834, 1194):
+                raise ValueError('Background autoplay requires the upright 834 × 1194 iPad.')
+            with diagnostics(app=app):
+                app.run()
     except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError) as e:
         message = f'Could not start Block Blast helper: {e}'
         print(message, file=sys.stderr)
@@ -1044,3 +1471,7 @@ if __name__ == '__main__':
             except BrokenPipeError:
                 pass
         sys.exit(1)
+    finally:
+        for mirror_proc in mirrors:
+            mirror_proc.terminate()  # mirror-ipad hands the iPad back to normal USB mode before it exits
+            mirror_proc.wait()

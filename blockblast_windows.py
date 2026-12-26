@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import random
 import sys
 from urllib.request import urlopen
 
@@ -65,7 +66,7 @@ def run(auto):
     app.auto = auto
     auto.paused = True
 
-    def get_frame():
+    def get_frame(mirrors_only=False):
         frame = capture(URL, auto.pts)
         h, w = frame.shape[:2]
         client = {'title': FRAME, 'class': '', 'at': [0, 0], 'size': [w, h]}
@@ -84,12 +85,13 @@ def run(auto):
 
     def tick():
         app.tick()
-        root.after(50, tick)
+        root.after(random.randint(45, 70), tick)
 
     root.bind('<space>', toggle)
     tk.Button(root, text='Pause / resume', command=toggle).pack(pady=8)
-    root.after(50, tick)
-    root.mainloop()
+    root.after(random.randint(45, 70), tick)
+    with bb.diagnostics(app=app):
+        root.mainloop()
     auto.paused = True
 
 
